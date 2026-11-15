@@ -2,6 +2,24 @@
 
 本文记录本轮项目审查和后续实现中完成的架构与工程变更。
 
+## 并发、预算与费用(C 部分)
+
+- 并发批次新增只读判定:批次里只要有会写的 `bash` 命令就整批串行,消除同一轮两个 shell 写同一文件的竞态。
+- 新增 `pirl/locking.py`(`fcntl` 建议锁,无 `fcntl` 时退化为 no-op);`SkillStore._upsert` 的读-改-写在其保护下完成。
+- 只读探索的停滞阈值与写操作解耦:默认 `2 × no_progress_limit`(6 轮),`Agent(read_only_limit=...)` 可覆盖。
+- `Agent.context_budget` 默认 16000 → 24000,并新增 `--context-budget` / `PIRL_CONTEXT_BUDGET`;真实窗口仍优先(`window - reserve`)。
+- 费用估算接线:`PIRL_COST_INPUT_PER_1K` / `PIRL_COST_OUTPUT_PER_1K` 作为 CLI 参数的环境回退,run 结束打印 `[cost] $…`。
+
+## 路径、技能与历史(B 部分)
+
+- 新增 `PathPolicy`:按 `resolve()` 后的真实路径分类(workspace / 只读根 / bookkeeping / 外部),文件工具与 bash 的路径 token 共用一套判定;`_ABSOLUTE_PATH`、`.pirl` 前缀正则这两套文本启发式退役(绝对路径形式的 bookkeeping 以前能绕过)。
+- 技能目录成为只读根:全局 `~/.pirl/skills/active`、项目 `<cwd>/.pirl/skills` 可读不可写。此前默认 store 在 workspace 外,`read_file` 永远返回 "path escapes workspace"——渐进披露的正文加载从未成功过。
+- 效用统计改为按工具调用实际碰到的路径判定 skill,`bash cat` 与 `read_file` 等价,`adopt_skill` 语义不变。
+- `bash` 纳入 mutation 集合,工作区指纹改为"上次结果缓存 + 每轮最多一次遍历",并在只读命令前缀上跳过;shell 编辑终于算文件进展。
+- `--verify` 需要执行能力:`--no-bash` 或 `--executor none` 时启动即报错;executor 为 `none` 时 `_verify` 显式返回不可用。
+- `list_runs`/`read_run`/`search_history` 改为内部工具(模型不再看到),新增 `pirl runs|show|search` 供人使用。
+- 新增 `pirl/redaction.py`:journal 与 run record 共用同一套凭据脱敏,journal 重放的是脱敏后的历史。
+
 ## 执行层与循环守卫
 
 - 模型侧只保留一个执行工具 `bash`(与 pi/dsh 一致)；`exec` 退为宿主内部通道，不再出现在 `ToolRegistry.specs()`。
@@ -9,7 +27,11 @@
 - `ExecutionPolicy` 不再用路径前缀正则判边界；命令中的绝对路径 `resolve()` 后与工作区比较，工作区位于 `/home` 下也不会误伤自己。
 - 选中非 host 执行器(`rust`/`none`)时，`bash` 以 `bash -c <command>` 进入执行器，沙箱/禁用对模型真实生效。
 - 循环守卫(重复调用、无新证据、无文件进展)不再被 `--max-steps` 关闭；命中先给一次转向提示，再命中才终止。
-- `.pirl/` 从模型文件视野中移除(读写拒绝、列举/搜索跳过)。
+- `.pirl/` 从模型文件视野中移除(读写拒绝、列举/搜索跳过,shell 里的 `.pirl` 路径同样拒绝)。
+- `--no-bash` 时 `bash` 不再出现在模型工具表中。
+- 执行器选择真实生效:只有 `direct` 由宿主直接跑 shell,其余后端(含第三方插件)收到 `bash -c` argv。
+- 停滞判据的证据键按"程序 + 最多两个位置参数"归一,不同子命令算新证据。
+- 删除 `[execution] ... approval=...` 启动横幅:宿主 `direct` 后端不经过审批中间件,横幅会让人误以为有闸门。审批/策略的适用范围改由 `--approval` 帮助文本、README 与 `ExecutionPolicy` docstring 明确说明。
 
 ## 初始架构审查
 

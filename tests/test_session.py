@@ -519,3 +519,13 @@ def test_session_store_appends_without_rewriting(tmp_path):
 
     assert len(path.read_text(encoding="utf-8").strip().splitlines()) == 3
     assert len(store.load()) == 3
+
+def test_journal_redacts_credentials(tmp_path):
+    from pirl.session import SessionManager
+
+    path = tmp_path / "s.jsonl"
+    session = SessionManager.create(path, cwd=str(tmp_path))
+    session.append_message({"role": "tool", "content": "API_KEY=sk-live-123456"})
+    raw = path.read_text(encoding="utf-8")
+    assert "sk-live-123456" not in raw
+    assert "[REDACTED]" in raw

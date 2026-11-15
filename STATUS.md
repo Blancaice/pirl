@@ -39,11 +39,17 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 | `a75899c` | compaction(阈值触发蒸馏旧 tool results) |
 | `2fcb1a9` | 运行时 harness 抽取 + Agent 内核协议化(Protocols)+ rust-exec 沙箱 + 安全默认(bash 默认关/ExecutionPolicy/脱敏/adopt_skill 归因/checkpoint/并行工具) |
 
-## 本轮修复(未提交,273 个用例)
+## 本轮修复(未提交,295 个用例)
 
 - **执行层收敛到单一 bash**:`exec` 从工具表下线(仍保留内部 dispatch),`bash` 可并发、可传 `timeout_seconds`;`--allow-bash` 变成兼容用的 no-op,新增 `--no-bash`。选中 `rust`/`none` 后端时 `bash` 走执行器 argv 通道。
 - **路径边界按 resolved path 判定**:删掉 `/etc|/home|...` 前缀正则,改为命令里绝对路径 `resolve()` 后与工作区比较,工作区自己的路径不再被误杀;补 `~`、`$HOME`、`..` 三类逃逸模式。
-- **`.pirl/` 退出模型视野**:文件工具拒绝读写,`list_files`/`search` 跳过;`pirl-demo` 里旧的 journal/objects/runs/plan.json 已清理。
+- **`.pirl/` 退出模型视野**:文件工具拒绝读写,`list_files`/`search` 跳过,bash 里出现 `.pirl` 路径也拒绝;`pirl-demo` 里旧的 journal/objects/runs/plan.json 已清理。
+- **`--no-bash` 不再下发死工具**:policy 关掉执行时 `bash` 从 `specs()` 消失,模型不会对着一调用就报错的工具反复试探。
+- **第三方执行器不再被静默绕过**:只有 `direct` 后端由宿主直接跑 shell;`rust`/`none`/插件后端(docker、ssh…)一律收到 `bash -c <command>` 的 argv。
+- **证据键细化**:同程序不同子命令(`pytest` / `unittest` / `compileall`)算新证据,避免把正常的多轮验证误判成空转。
+- **C 部分(工程性)**:并发批次只放行只读命令(含 shell 写检测),`bash` 写串行;`skill-registry.json` 读-改-写加 `fcntl` 建议锁;只读停滞阈值独立为 `2 × no_progress_limit`(默认 6);`--context-budget`/`PIRL_CONTEXT_BUDGET` 可调压缩触发点,默认 24000;`PIRL_COST_*` 或 CLI 参数给出单价后打印 `[cost]`。
+- **B 部分(语义一致)**:路径判定统一到 `PathPolicy`(解析后分类为 workspace / 只读根 / bookkeeping / 外部);技能目录成为只读根,`read_file` 与 `bash cat` 都能真正打开 skill 正文,效用统计改按"碰到的路径"而不是工具名;`bash` 纳入 mutation 集合并缓存指纹(每轮最多走一次);`--verify` 与 `--no-bash`/`--executor none` 在启动时直接报错;历史三工具改为内部工具,人用 `pirl runs|show|search`;journal 落盘走统一 `redaction`。
+- **A 部分(诚实性)**:删掉 `[execution] backend=... approval=...` 横幅——它宣称的审批对宿主 bash 并不生效;`--approval` 的帮助文本、README 与 `ExecutionPolicy` docstring 统一写成"只管后端托管执行"和"词法护栏,不是沙箱"。
 - **循环守卫与 `--max-steps` 解耦**:重复调用、无新证据(只读轮)、无文件进展都会先提示再终止;read-only 轮不再被当成"没有停滞"。
 - 断言更新:新增 exec 不下发、bash 并发、工作区绝对路径放行、`.pirl` 不可读、只读重复收尾、step cap 不禁用守卫 6 组用例。
 

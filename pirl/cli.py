@@ -85,6 +85,17 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_cmd = sub.add_parser("verify", help="run a proposal directory's held-out tests")
     verify_cmd.add_argument("directory")
 
+    runs_cmd = sub.add_parser("runs", help="list recorded runs in a workspace")
+    runs_cmd.add_argument("--cwd", default=".")
+
+    show = sub.add_parser("show", help="print one recorded run as JSON")
+    show.add_argument("run_id")
+    show.add_argument("--cwd", default=".")
+
+    search = sub.add_parser("search", help="search recorded runs")
+    search.add_argument("query")
+    search.add_argument("--cwd", default=".")
+
     run = sub.add_parser("run", help="run one task in a workspace")
     run.add_argument("task")
     run.add_argument("--cwd", default=".")
@@ -126,8 +137,9 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["on-request", "auto", "never"],
         default="on-request",
         help=(
-            "process approval policy: ask interactively, run without prompts, "
-            "or deny execution (this is not a sandbox)"
+            "approval policy for backend-mediated execution (rust/plugins). The "
+            "host `direct` backend runs bash itself, so this does not gate the "
+            "default shell tool and is not a sandbox"
         ),
     )
     run.add_argument(
@@ -145,6 +157,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="model context window in tokens (enables reserve-based compaction)",
+    )
+    run.add_argument(
+        "--context-budget",
+        type=int,
+        default=None,
+        help=(
+            "tokens that trigger compaction when --context-window is unknown "
+            "(default: 24000; the window minus reserve wins when both are set)"
+        ),
     )
     run.add_argument(
         "--keep-recent-tokens",
@@ -359,6 +380,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 return str(event)
 
     workspace = Path(args.cwd).expanduser().resolve()
+    if args.verify and (args.no_bash or args.executor == "none"):
+        print(
+            "pirl: --verify needs process execution; it cannot run with "
+            "--no-bash or --executor none",
+            file=sys.stderr,
+        )
+        return 2
     load_dotenv()
     try:
         client = client_from_env()
@@ -411,18 +439,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     executor = PolicyExecutor(
         executor, lambda request: execution_policy.check_exec(request.argv)
     )
-    info = executor.info
-    print(
-        f"[execution] backend={info.name} isolation={info.isolation} "
-        f"filesystem={info.filesystem_boundary} network={info.network_boundary} "
-        f"approval={info.approval}",
-        file=sys.stderr,
-    )
     registry = ToolRegistry(
         workspace,
         builtin_tools(),
         policy=execution_policy,
         executor=executor,
+        # Skills live outside the workspace (global store) or under
+        # ``<workspace>/.pirl/skills`` (project store); both are read-only roots
+        # so the model can actually open a skill body it was told about.
+        read_roots=(store.active_dir, workspace / ".pirl" / "skills"),
     )
     loop = SelfGenLoop(store, generator=generator_from_client(client))
     learning = SkillLearningPlugin(
@@ -453,6 +478,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             provider=str(getattr(client, "base_url", "") or ""),
         )
     window = args.context_window or int(os.environ.get("PIRL_CONTEXT_WINDOW", "0") or 0) or None
+    context_budget = (
+        args.context_budget
+        or int(os.environ.get("PIRL_CONTEXT_BUDGET", "0") or 0)
+        or None
+    )
     keep_recent_tokens = (
         args.keep_recent_tokens
         or int(os.environ.get("PIRL_KEEP_RECENT_TOKENS", "0") or 0)
@@ -471,6 +501,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if summarizer_model
         else None
     )
+    input_cost = args.input_cost_per_1k
+    if input_cost is None:
+        input_cost = _float_env("PIRL_COST_INPUT_PER_1K")
+    output_cost = args.output_cost_per_1k
+    if output_cost is None:
+        output_cost = _float_env("PIRL_COST_OUTPUT_PER_1K")
     stream_enabled = not args.no_stream
 
     def emit_text(chunk: str) -> None:
@@ -503,9 +539,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         max_runtime_seconds=args.max_runtime_seconds,
         max_tool_calls=args.max_tool_calls,
         max_cost_usd=args.max_cost_usd,
-        input_cost_per_1k=args.input_cost_per_1k,
-        output_cost_per_1k=args.output_cost_per_1k,
+        input_cost_per_1k=input_cost,
+        output_cost_per_1k=output_cost,
         context_window=window,
+        context_budget=context_budget,
         keep_recent_tokens=keep_recent_tokens,
         summarizer_client=summarizer_client,
         stream=stream_enabled,
@@ -538,6 +575,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"[usage] ↑{usage.prompt_tokens} ↓{usage.completion_tokens} Σ{usage.total_tokens}",
         file=sys.stderr,
     )
+    if input_cost is not None and output_cost is not None:
+        cost = (
+            usage.prompt_tokens / 1000 * input_cost
+            + usage.completion_tokens / 1000 * output_cost
+        )
+        print(f"[cost] ${cost:.4f}", file=sys.stderr)
     print(f"[session] {session_path}", file=sys.stderr)
     if result.loop_result is not None:
         loop_result = result.loop_result
@@ -557,6 +600,61 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if result.outcome == "success" else 1
 
 
+def _float_env(name: str) -> Optional[float]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _cmd_runs(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .run_history import RunStore
+
+    runs = RunStore(Path(args.cwd).expanduser().resolve()).list_runs()
+    if not runs:
+        print("no runs")
+        return 0
+    for record in runs:
+        print(
+            f"{record['run_id']}\t{record['outcome']}\t"
+            f"{record['started_at']}\t{record['task']}"
+        )
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .run_history import RunStore
+
+    record = RunStore(Path(args.cwd).expanduser().resolve()).read_run(args.run_id)
+    if record is None:
+        print(f"pirl: run not found: {args.run_id}", file=sys.stderr)
+        return 1
+    print(json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .run_history import RunStore
+
+    hits = RunStore(Path(args.cwd).expanduser().resolve()).search(args.query)
+    if not hits:
+        print("no matches")
+        return 0
+    for hit in hits:
+        print(f"{hit['run_id']}\t{hit['outcome']}\t{hit['task']}")
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -571,6 +669,9 @@ def main(argv: Optional[list] = None) -> int:
         "reject": _cmd_reject,
         "review": _cmd_review,
         "restore": _cmd_restore,
+        "runs": _cmd_runs,
+        "show": _cmd_show,
+        "search": _cmd_search,
         "verify": _cmd_verify,
         "run": _cmd_run,
     }

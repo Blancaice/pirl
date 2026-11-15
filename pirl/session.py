@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from .redaction import redact_message, redact_text
+
 SESSION_VERSION = 3
 CONFIG_DIR_NAME = ".pirl"
 SESSIONS_DIR_NAME = "sessions"
@@ -271,7 +273,7 @@ class SessionManager:
         return entry
 
     def append_message(self, message: Mapping[str, Any], usage: Mapping[str, int] | None = None) -> Dict[str, Any]:
-        stored = dict(message)
+        stored = redact_message(message)
         if usage is not None:
             stored["_usage"] = dict(usage)
         return self._append({"type": "message", "message": stored})
@@ -291,7 +293,7 @@ class SessionManager:
             {
                 "type": "compaction",
                 "kind": kind,
-                "summary": summary,
+                "summary": redact_text(summary),
                 "firstKeptEntryId": first_kept_entry_id,
                 "tokensBefore": int(tokens_before),
                 "details": dict(details or {}),

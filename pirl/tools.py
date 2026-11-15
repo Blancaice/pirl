@@ -53,11 +53,14 @@ class ToolResult:
 
 @dataclass(frozen=True)
 class ExecutionPolicy:
-    """Policy gate for process execution.
+    """A lexical guard in front of the shell, not a sandbox.
 
-    This is deliberately not advertised as a sandbox: OS-level isolation must
-    be supplied by the host. The default blocks common escape/destructive
-    commands while keeping normal repository commands usable.
+    It rejects a few destructive/network command patterns and home-relative
+    escapes; :class:`ToolRegistry` separately rejects absolute paths that
+    resolve outside the workspace. Both are text-level checks: any interpreter
+    bypasses them (``python -c "shutil.rmtree(...)"``), and a symlink inside the
+    workspace can still point outside. OS-level isolation has to come from the
+    executor backend (``--executor rust`` or a plugin), never from here.
     """
 
     allow_bash: bool = True
@@ -67,11 +70,6 @@ class ExecutionPolicy:
         r"\bgit\s+reset\s+--hard\b",
         r"\b(curl|wget|ssh|scp|nc|telnet|sudo|mkfs(?:\.\w+)?|shutdown|reboot)\b",
         r"\bdd\s+if=",
-        # Home-relative escapes. Absolute paths are checked against the
-        # workspace by :class:`ToolRegistry`, never by a path-prefix regex:
-        # a workspace living under /home must not match its own deny rule.
-        r"(?:^|[\s;|&])~(?=/|$|\s)",
-        r"\$\{?HOME\b",
         r"(?:^|[\s;|&])\.\.(?=/|$|\s)",
     )
 
@@ -100,13 +98,21 @@ class ExecutionPolicy:
 
 
 @dataclass(frozen=True)
+class ToolContext:
+    """What a tool may touch: the workspace and the policy for its paths."""
+
+    workspace: Path
+    policy: PathPolicy
+
+
+@dataclass(frozen=True)
 class Tool:
     """A model-facing tool: JSON-Schema declaration plus an execute function."""
 
     name: str
     description: str
     parameters: Dict[str, Any]
-    execute: Callable[[Dict[str, Any], Path], ToolResult]
+    execute: Callable[[Dict[str, Any], ToolContext], ToolResult]
     parallel_safe: bool = False
     # Internal dispatchers (``exec``) stay registered for the host but are
     # never advertised to the model: one execution tool is the whole point.
@@ -128,9 +134,12 @@ class ToolRegistry:
         executor: Executor | None = None,
         approval_mode: str = "on-request",
         approver: Callable[[ExecRequest], bool] | None = None,
+        read_roots: Sequence[str | Path] = (),
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.policy = policy or ExecutionPolicy()
+        self.path_policy = PathPolicy.build(self.workspace, read_roots)
+        self._context = ToolContext(self.workspace, self.path_policy)
         if executor is None:
             configured: Executor = DirectExecutor()
             configured = ApprovalExecutor(configured, approval_mode, approver)
@@ -144,7 +153,11 @@ class ToolRegistry:
 
     def specs(self) -> List[ToolSpec]:
         """Only tools the model may call; internal dispatchers stay hidden."""
-        return [t.to_spec() for t in self._tools.values() if t.model_facing]
+        return [
+            t.to_spec()
+            for t in self._tools.values()
+            if t.model_facing and not (t.name == "bash" and not self.policy.allow_bash)
+        ]
 
     def can_parallel(self, names: Sequence[str]) -> bool:
         """Only explicitly read-only tools may run concurrently."""
@@ -161,7 +174,9 @@ class ToolRegistry:
             reason = self.policy.check_bash(command)
             if reason:
                 return ToolResult("", reason)
-            escape = _outside_workspace(self.workspace, command)
+            escape = check_command(
+                self.path_policy, command, write=_looks_like_write(command)
+            )
             if escape:
                 return ToolResult("", escape)
             return self._run_bash(args)
@@ -176,7 +191,9 @@ class ToolRegistry:
             timeout = args.get("timeout_seconds", 60)
             if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 600:
                 return ToolResult("", "timeout_seconds must be an integer between 1 and 600")
-            escape = _outside_workspace(self.workspace, shlex.join(argv))
+            escape = check_command(
+                self.path_policy, shlex.join(argv), write=False
+            )
             if escape:
                 return ToolResult("", escape)
             request = ExecRequest(
@@ -197,7 +214,7 @@ class ToolRegistry:
             except Exception as exc:
                 return ToolResult("", f"rust executor failed: {exc}")
         try:
-            return tool.execute(args, self.workspace)
+            return tool.execute(args, self._context)
         except Exception as exc:  # noqa: BLE001 - tool impls touch fs/process
             return ToolResult("", f"tool {name} raised: {exc}")
 
@@ -217,8 +234,12 @@ class ToolRegistry:
         while hasattr(backend, "inner"):
             backend = backend.inner
         name = getattr(getattr(backend, "info", None), "name", "direct")
-        if name not in ("rust", "none"):
-            return _bash(args, self.workspace, timeout)
+        # Only the host backend runs the shell itself. Every other backend --
+        # built-in (rust, none) or third-party (docker, ssh, ...) -- gets the
+        # shell as argv, otherwise a selected executor could be silently
+        # bypassed by the model's only execution tool.
+        if name == "direct":
+            return _bash(args, self._context, timeout)
         shell = shutil.which("bash") or os.environ.get("SHELL") or "/bin/sh"
         request = ExecRequest(
             (shell, "-c", command), self.workspace, str(args.get("reason", "")), timeout
@@ -244,10 +265,93 @@ def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
 
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w.~$/-:])(/[^\s;|&<>()'"`$]*)""")
 _TRAILING_JUNK = ".,:;)]}"
+_BOOKKEEPING_PATH = re.compile(r"""[^\s;|&<>()'"`]*\.pirl[^\s;|&<>()'"`]*""")
+_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+_URL = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_WRITE_HINTS = re.compile(
+    r"(?:^|[\s;|&])(?:rm|mv|cp|install|truncate|dd|touch|mkdir|chmod|chown|ln|tee)\b"
+)
+_READ_ONLY_PROGRAM = re.compile(
+    r"^\s*(?:sudo\s+)?(?:ls|cat|head|tail|wc|grep|rg|find|file|stat|du|pwd|echo|printf|"
+    r"git\s+(?:status|diff|log|show|branch|rev-parse)|pytest|"
+    r"python\d*\s+-m\s+(?:pytest|unittest))\b"
+)
+BOOKKEEPING_MESSAGE = (
+    f"{BOOKKEEPING_DIR}/ holds pirl's own bookkeeping (session journal, run "
+    "history, object store); it is not task content. Leave it alone."
+)
+
+
+@dataclass(frozen=True)
+class PathPolicy:
+    """Which paths a tool may read and write, decided on resolved paths.
+
+    Order matters: an explicit read root (a skill directory) wins over the
+    workspace bookkeeping directory, because skills live under
+    ``<workspace>/.pirl/skills`` while journals live in ``<workspace>/.pirl``.
+    """
+
+    workspace: Path
+    read_roots: tuple[Path, ...] = ()
+
+    @classmethod
+    def build(
+        cls, workspace: str | Path, read_roots: Sequence[str | Path] = ()
+    ) -> "PathPolicy":
+        roots: List[Path] = []
+        for raw in read_roots:
+            try:
+                roots.append(Path(raw).expanduser().resolve())
+            except (OSError, RuntimeError):
+                continue
+        return cls(Path(workspace).resolve(), tuple(roots))
+
+    def resolve(self, raw: str) -> Optional[Path]:
+        path = Path(_expand_home(str(raw))).expanduser()
+        if not path.is_absolute():
+            path = self.workspace / path
+        try:
+            return path.resolve()
+        except (OSError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _under(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def kind(self, path: Path) -> str:
+        if any(self._under(path, root) for root in self.read_roots):
+            return "read_only"
+        if self._under(path, self.workspace / BOOKKEEPING_DIR):
+            return "bookkeeping"
+        if self._under(path, self.workspace):
+            return "workspace"
+        return "outside"
+
+    def _check_target(self, target: Path, raw: str, *, write: bool) -> str:
+        kind = self.kind(target)
+        if kind == "bookkeeping":
+            return BOOKKEEPING_MESSAGE
+        if kind == "outside":
+            return f"path outside workspace: {raw}"
+        if kind == "read_only" and write:
+            return f"read-only root, write refused: {raw}"
+        return ""
+
+    def locate(self, raw: str, *, write: bool = False) -> tuple[Optional[Path], str]:
+        target = self.resolve(raw)
+        if target is None:
+            return None, f"cannot resolve path: {raw}"
+        error = self._check_target(target, raw, write=write)
+        return (target, "") if not error else (None, error)
 
 
 def _absolute_paths(text: str) -> List[str]:
-    """Absolute-path-looking tokens in a command string."""
+    """Absolute-path-looking substrings (for paths embedded in code strings)."""
     found: List[str] = []
     for raw in _ABSOLUTE_PATH.findall(text):
         candidate = raw.rstrip(_TRAILING_JUNK)
@@ -256,19 +360,73 @@ def _absolute_paths(text: str) -> List[str]:
     return found
 
 
-def _outside_workspace(workspace: Path, text: str) -> str:
-    """Reject paths outside the workspace; ``""`` means every path is inside.
+def _shell_tokens(command: str) -> List[str]:
+    """Split a shell command, keeping punctuation (``;``, ``>``) separate."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return command.split()
 
-    This is a boundary check on resolved paths, not a regex on path prefixes:
-    a workspace under ``/home/...`` must be allowed to name itself.
-    """
-    for raw in _absolute_paths(text):
-        try:
-            resolved = Path(raw).expanduser().resolve()
-        except (OSError, RuntimeError):
+
+def _command_paths(command: str) -> List[str]:
+    """Path-looking tokens in a shell command; resolution decides the rest."""
+    tokens = _shell_tokens(command)
+    candidates: List[str] = []
+    for token in tokens:
+        text = token
+        if _URL.match(text):
             continue
-        if not resolved.is_relative_to(workspace):
-            return f"path outside workspace: {raw}"
+        if "=" in text:
+            text = text.split("=", 1)[1]
+        text = re.sub(r"^\d*[<>]+", "", text)
+        text = _expand_home(text).rstrip(",;")
+        if text == "..":
+            candidates.append(text)
+            continue
+        if not text or text in ("-", "|", "&&", "||", ";", "~"):
+            continue
+        if (
+            text.startswith(("/", "~/", "./", "../", ".pirl/"))
+            or "/" in text
+        ):
+            candidates.append(text)
+    for raw in _BOOKKEEPING_PATH.findall(command):
+        candidates.append(raw)
+    return candidates
+
+
+def _expand_home(text: str) -> str:
+    """Resolve ``$HOME`` / ``${HOME}`` so those tokens can be classified."""
+    if "$HOME" in text or "${HOME}" in text:
+        home = str(Path.home())
+        text = text.replace("${HOME}", home).replace("$HOME", home)
+    return text
+
+
+def _looks_like_write(command: str) -> bool:
+    """Conservative: a command writes unless it is a known read-only probe."""
+    stripped = re.sub(r"\d*>&\d+|\d*>\s*/dev/(?:null|stdout|stderr|tty)", " ", command)
+    if ">" in stripped or _WRITE_HINTS.search(stripped):
+        return True
+    return "sed -i" in stripped or "git apply" in stripped
+
+
+def _bash_looks_read_only(command: str) -> bool:
+    return not _looks_like_write(command) and bool(_READ_ONLY_PROGRAM.match(command))
+
+
+def check_command(policy: PathPolicy, command: str, *, write: bool) -> str:
+    """Reject bookkeeping, read-root writes, and paths outside the workspace."""
+    seen: set[str] = set()
+    for raw in [*_command_paths(command), *_absolute_paths(command)]:
+        if not raw or raw in seen or raw in _SINKS:
+            continue
+        seen.add(raw)
+        error = policy.locate(raw, write=write)[1]
+        if error:
+            return error
     return ""
 
 
@@ -284,39 +442,13 @@ def _render_exec(result: Any) -> ToolResult:
     return ToolResult(_truncate(display), error)
 
 
-def _visible_path(workspace: Path, raw: str) -> tuple[Optional[Path], str]:
-    """Resolve a model-facing path; reject escapes and pirl's own bookkeeping."""
-    target = _resolve(workspace, raw)
-    if target is None:
-        return None, "path escapes workspace"
-    try:
-        target.relative_to(workspace / BOOKKEEPING_DIR)
-    except ValueError:
-        return target, ""
-    return None, (
-        f"{BOOKKEEPING_DIR}/ holds pirl's own bookkeeping (session journal, run "
-        "history, object store); it is not task content. Leave it alone."
-    )
-
-
-def _resolve(workspace: Path, raw: str) -> Optional[Path]:
-    """Resolve a relative-to-workspace or absolute path; ``None`` if it escapes."""
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = workspace / p
-    p = p.resolve()
-    if not p.is_relative_to(workspace):
-        return None
-    return p
-
-
 # --------------------------------------------------------------------------- #
 # Built-in tools
 # --------------------------------------------------------------------------- #
 
 
-def _list_files(args: Dict[str, Any], workspace: Path) -> ToolResult:
-    target, error = _visible_path(workspace, args.get("path", "."))
+def _list_files(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    target, error = ctx.policy.locate(str(args.get("path", ".")))
     if target is None:
         return ToolResult("", error)
     if not target.is_dir():
@@ -330,8 +462,8 @@ def _list_files(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult("\n".join(lines) or "(empty)")
 
 
-def _read_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
-    target, error = _visible_path(workspace, str(args.get("path", "")))
+def _read_file(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    target, error = ctx.policy.locate(str(args.get("path", "")))
     if target is None:
         return ToolResult("", error)
     if not target.is_file():
@@ -350,11 +482,11 @@ def _read_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(header + _truncate("\n".join(lines[start - 1 : end])))
 
 
-def _write_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _write_file(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     content = args.get("content", "")
     if not isinstance(content, str):
         return ToolResult("", "content must be a string")
-    target, error = _visible_path(workspace, str(args.get("path", "")))
+    target, error = ctx.policy.locate(str(args.get("path", "")), write=True)
     if target is None:
         return ToolResult("", error)
     try:
@@ -365,11 +497,12 @@ def _write_file(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(f"wrote {len(content)} chars to {target}")
 
 
-def _search(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _search(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     pattern = args.get("pattern", "")
     if not isinstance(pattern, str) or not pattern:
         return ToolResult("", "pattern is required")
-    root, error = _visible_path(workspace, str(args.get("path", ".")))
+    workspace = ctx.workspace
+    root, error = ctx.policy.locate(str(args.get("path", ".")))
     if root is None:
         return ToolResult("", error)
 
@@ -419,10 +552,11 @@ def _search(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(_truncate("\n".join(hits)) if hits else "no matches")
 
 
-def _bash(args: Dict[str, Any], workspace: Path, timeout: int = 60) -> ToolResult:
+def _bash(args: Dict[str, Any], ctx: ToolContext, timeout: int = 60) -> ToolResult:
     command = args.get("command", "")
     if not isinstance(command, str) or not command.strip():
         return ToolResult("", "command is required")
+    workspace = ctx.workspace
     try:
         proc = subprocess.Popen(
             command,
@@ -450,7 +584,8 @@ def _bash(args: Dict[str, Any], workspace: Path, timeout: int = 60) -> ToolResul
     return ToolResult(_truncate(out) if out else f"(no output, exit {proc.returncode})")
 
 
-def _apply_patch(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _apply_patch(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    workspace = ctx.workspace
     patch = args.get("patch", "")
     if not isinstance(patch, str) or not patch.strip():
         return ToolResult("", "patch is required")
@@ -482,8 +617,8 @@ def _apply_patch(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult("patch applied")
 
 
-def _list_runs(args: Dict[str, Any], workspace: Path) -> ToolResult:
-    runs = RunStore(workspace).list_runs()
+def _list_runs(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    runs = RunStore(ctx.workspace).list_runs()
     if not runs:
         return ToolResult("no past runs")
     lines = [
@@ -493,18 +628,18 @@ def _list_runs(args: Dict[str, Any], workspace: Path) -> ToolResult:
     return ToolResult(_truncate("\n".join(lines)))
 
 
-def _read_run(args: Dict[str, Any], workspace: Path) -> ToolResult:
-    record = RunStore(workspace).read_run(str(args.get("run_id", "")))
+def _read_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    record = RunStore(ctx.workspace).read_run(str(args.get("run_id", "")))
     if record is None:
         return ToolResult("", f"run not found: {args.get('run_id', '')}")
     return ToolResult(_truncate(json.dumps(record.to_dict(), ensure_ascii=False, indent=2)))
 
 
-def _search_history(args: Dict[str, Any], workspace: Path) -> ToolResult:
+def _search_history(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     query = str(args.get("query", ""))
     if not query:
         return ToolResult("", "query is required")
-    hits = RunStore(workspace).search(query)
+    hits = RunStore(ctx.workspace).search(query)
     if not hits:
         return ToolResult("no matches")
     lines = [f"{h['run_id']}\t{h['outcome']}\t{h['task']}" for h in hits]
@@ -631,6 +766,7 @@ def builtin_tools() -> List[Tool]:
             {"type": "object", "properties": {}},
             _list_runs,
             True,
+            model_facing=False,
         ),
         Tool(
             "read_run",
@@ -642,6 +778,7 @@ def builtin_tools() -> List[Tool]:
             },
             _read_run,
             True,
+            model_facing=False,
         ),
         Tool(
             "search_history",
@@ -653,5 +790,6 @@ def builtin_tools() -> List[Tool]:
             },
             _search_history,
             True,
+            model_facing=False,
         ),
     ]

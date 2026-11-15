@@ -28,10 +28,12 @@ pirl/
 ├── checkpoint.py    # 单文件快照 + identity 校验(主 journal 已改为 session.py)
 ├── plugins/compaction.py # 确定性切点 / token 计数 / 结构化摘要 / 失败判定
 ├── run_memory.py    # 跨 run 记忆(追加 section,不碰 persona)
+├── redaction.py     # 凭据形态字符串脱敏(journal 与 run record 共用)
+├── locking.py       # fcntl 建议锁(skill-registry.json 的读-改-写)
 ├── env.py           # 最小 .env 加载(不覆盖已 export 的变量,值按字面量)
 ├── ui.py            # ui.confirm / ui.select(TTY 感知,非交互回退)
 └── __main__.py      # CLI(scan / prompt / expand / init / ls / activate / retire / reject / review / verify / run)
-tests/               # pytest 测试(192 个用例)
+tests/               # pytest 测试(295 个用例)
 ```
 
 ## 运行时增强
@@ -58,7 +60,16 @@ tests/               # pytest 测试(192 个用例)
 - **单一执行工具**:模型只看到 `bash`(和 pi/dsh 一样),`exec(argv)` 仅作为宿主内部通道保留(验证器、插件),不再发给模型——两套执行原语并存时模型会在两者之间来回试探。
 - **并发工具调用**:同一轮里的多个只读工具或 `bash` 会并发执行(`max_tool_workers`,默认 4);`write_file`/`apply_patch` 仍串行,混入写调用的批次整体串行。
 - **循环守卫常开**:重复调用、无新证据、无文件进展都会先给一次转向提示("停止调查,要么 finish,要么说清还缺哪个检查"),再犯即终止;`--max-steps` 只是外层上限,不再把守卫关掉。
-- **`.pirl/` 对模型不可见**:文件工具拒绝读写 `.pirl/`(session journal、run 历史、object store),`list_files`/`search` 也跳过它——否则模型会把自己的历史当成任务线索,越查越像有内幕。
+- **`.pirl/` 对模型不可见**:文件工具拒绝读写 `.pirl/`(session journal、run 历史、object store),`list_files`/`search` 也跳过它——否则模型会把自己的历史当成任务线索,越查越像有内幕。判定在 `resolve()` 之后的路径上做:绝对路径、`~`/`$HOME`、`..` 都先展开再分类——技能只读根放行,其余工作区外路径拒绝;bash 命令里的路径 token 走同一套规则。
+- **技能正文真的可读**:文件工具在 workspace 之外额外承认两个**只读根**——全局 `~/.pirl/skills/active` 与项目 `<cwd>/.pirl/skills`。写在只读根下被拒(激活/改稿走生命周期命令),读则放行;`bash cat` 同样可以。此前默认 store 在 workspace 外,`read_file` 一律"path escapes workspace",skill 正文从未被真正打开过。
+- **效用统计按路径而不是工具名**:一次工具调用碰到的路径落在哪个 skill 目录下,就算哪个 skill 的 retrieve;`read_file` 和 `bash cat` 等价。
+- **run 历史工具不再下发**:`list_runs` / `read_run` / `search_history` 标为内部工具,模型看不到(它们会把上一轮完整 trace 端回来);人用 `pirl runs|show|search`。
+- **journal 落盘脱敏**:`SessionManager` 写 JSONL 前对 `content` 与 tool-call `arguments` 跑同一套 `redaction`,重放的历史是脱敏后的版本。
+- **并发只给只读命令**:`bash` 虽然是并发安全的声明,但一个批次里只要有会写的 shell 命令,整批就串行执行——两个命令不会同时改同一个文件。
+- **只读探索给更宽的窗口**:无进展判定对写操作仍是 3 轮,对纯读探索是 `2 ×` 该值(默认 6),避免把"换着参数跑测试"误判成空转。
+- **注册表加锁**:`skill-registry.json` 的读-改-写现在包在 `fcntl` 建议锁里(无 `fcntl` 的主机退化为原来的行为),并发 `run` 与 `activate` 不再丢更新。
+- **压缩预算可调**:`--context-budget` / `PIRL_CONTEXT_BUDGET` 控制"窗口未知时"的压缩触发点(默认 24000);知道真实窗口时用 `window - reserve`。
+- **费用估算**:`PIRL_COST_INPUT_PER_1K` / `PIRL_COST_OUTPUT_PER_1K`(或同名 CLI 参数)给出价格后,run 结束会打印 `[cost] $…`。
 - **路径边界按真实路径判定**:命令里的绝对路径先 `resolve()` 再看是否在工作区内,而不是拿 `/home`、`/etc` 之类前缀正则硬匹配(工作区在 `/home` 下时,旧规则会拒绝工作区自己的路径)。
 
 ## A 部分实现要点(照抄 pi)
@@ -94,7 +105,7 @@ draft ──验证通过──▶ candidate ──人工激活──▶ active �
 pip install -r requirements.txt
 
 # 测试
-python -m pytest -q          # 192 passed
+python -m pytest -q          # 295 passed
 
 # ---- Part A ----
 python -m pirl scan <dir>                 # 发现 skill
@@ -107,6 +118,11 @@ python -m pirl ls [ROOT] --status active  # 查看注册表
 python -m pirl activate <name> --reviewer blanca --reason "..."  # 人工激活
 python -m pirl retire <name> --reason "..."                      # 退役
 python -m pirl verify <dir>               # 跑一个提案目录的留出样例
+
+# ---- run 历史(模型侧已下线,人用) ----
+python -m pirl runs --cwd <dir>            # 列出 run
+python -m pirl show <run_id> --cwd <dir>   # 打印完整 run record(已脱敏)
+python -m pirl search <query> --cwd <dir>  # 按任务/答复/轨迹检索
 ```
 
 ## 编程接口
@@ -168,7 +184,7 @@ print(res.status, res.name, res.message)
 
 ## Agent 运行时(D 之后第 2 片)
 
-`tools.py` 提供工作区受限的文件工具和一个执行工具 `bash`(路径逃逸会被拒绝,输出截断),`agent.py`
+`tools.py` 提供工作区受限的文件工具(外加两个 skill 只读根)和一个执行工具 `bash`(绝对路径按 `resolve()` 后的真实路径判定越界,输出截断；这是词法护栏,不是沙箱),`agent.py`
 把 Part A(skills 进系统提示)和 Part B(末尾自生成)接在一个 turn loop 上。
 循环结束条件:模型给出纯文本答复(视为 success),或调用 `finish` 工具
 (`success` true/false)。skill 效用统计已自动接线:模型 `read_file` 命中 active
@@ -202,8 +218,15 @@ python -m pirl run "review the implementation" --cwd /path/to/repo --executor no
 换后端/禁用执行对模型是真实生效的。执行位置和外围控制由
 `Executor` 插件决定；内置 `direct` 直接使用宿主用户权限，`none` 禁止进程执行，
 设置 `PIRL_EXECUTOR` 后还可选择 `rust`。`PolicyExecutor`、`ApprovalExecutor` 和
-`AuditExecutor` 是可组合中间件。启动时会输出 backend、隔离声明、文件系统/网络
-边界和审批模式，这些信息也写入 run record。`direct` 明确不提供隔离。
+`AuditExecutor` 是可组合中间件。
+
+**边界说明**：`direct` 不提供隔离，`--approval` / `PolicyExecutor` 只作用于后端托管执行
+（`rust`、docker、ssh 等插件）；默认的宿主 `bash` 不经过它们，所以默认配置下并没有
+"审批"这一步。`ExecutionPolicy` 是命令文本上的词法护栏（`python -c "shutil.rmtree(...)"`
+这类总能绕开），路径检查同理：绝对路径按 `resolve()` 后的真实路径比对工作区，但符号
+链接、shell 变量仍可能越界。要真隔离只有一条路——`--executor rust` 或自建容器/远程后端。
+执行拓扑（backend、isolation、文件系统/网络边界、审批模式）只写入 run record，不再打印
+到 stderr。
 
 第三方包可以通过 Python entry point 注册执行器：
 
@@ -262,7 +285,7 @@ result = agent.run("summarize this repo")
 
 ## 已知边界
 
-- **单进程假设**:registry 是读-改-写,无进程间锁;写用临时文件 + `os.replace`
-  原子替换,但并发进程同时更新会丢写。多进程场景需自行加锁。
+- **并发写注册表**:现在用 `fcntl` 建议锁包住读-改-写(见 `pirl/locking.py`);
+  无 `fcntl` 的主机(Windows)仍退化为原子替换 + 单进程假设。
 - **draft 记录是审计轨迹**:`reject()` 会为被丢弃的提案留一条 `status="draft"`
   记录,`periodic_retire` 不清理它;长期运行会累积,可按需手动删除。

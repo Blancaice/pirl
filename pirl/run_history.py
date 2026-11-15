@@ -1,19 +1,20 @@
 """Durable cross-run history: full trajectories on disk, retrieved on demand.
 
-Each run is written as ``<cwd>/.pirl/runs/run_<id>.json``. By default only the
-compact ``last-run.md`` summary is injected into the prompt; the full history is
-reached through the ``list_runs`` / ``read_run`` / ``search_history`` tools, so
-context stays bounded (the same pattern as on-demand skill loading).
+Each run is written as ``<cwd>/.pirl/runs/run_<id>.json``. Only the compact
+``last-run.md`` summary is injected into the prompt; the full history is for
+humans (``pirl runs`` / ``show`` / ``search``) and is deliberately not offered
+to the model, which would otherwise re-read its own previous trajectories.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .redaction import redact
 
 CONFIG_DIR_NAME = ".pirl"
 RUNS_DIR_NAME = "runs"
@@ -134,19 +135,5 @@ class RunStore:
             return None
 
 
-_SECRET_RE = re.compile(
-    r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\b\s*[:=]\s*)([^\s,;&]+)"
-)
-_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)([^\s]+)")
-
-
-def _redact(value):
-    """Redact common credential-shaped strings before durable persistence."""
-    if isinstance(value, str):
-        value = _SECRET_RE.sub(r"\1[REDACTED]", value)
-        return _BEARER_RE.sub(r"\1[REDACTED]", value)
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _redact(item) for key, item in value.items()}
-    return value
+# Redaction lives in one module so journals and run records share it.
+_redact = redact

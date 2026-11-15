@@ -25,9 +25,10 @@ import shutil
 from dataclasses import MISSING, asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from .plugins.skills import CONFIG_DIR_NAME
+from .locking import file_lock
 
 STATUS_DRAFT = "draft"
 STATUS_CANDIDATE = "candidate"
@@ -161,9 +162,12 @@ class SkillStore:
         os.replace(tmp, self.registry_path)
 
     def _upsert(self, record: SkillRecord) -> None:
-        records = self._read_registry()
-        records[record.name] = record
-        self._write_registry(records)
+        # Read-modify-write under a lock: two processes updating different
+        # skills at the same time must not drop one of the updates.
+        with file_lock(self.root / ".registry.lock"):
+            records = self._read_registry()
+            records[record.name] = record
+            self._write_registry(records)
 
     # ------------------------------------------------------------------ #
     # Read access
@@ -331,18 +335,36 @@ class SkillStore:
     # Utility statistics (B6)
     # ------------------------------------------------------------------ #
 
+    def _mutate(self, name: str, update: Callable[[SkillRecord], None]) -> SkillRecord:
+        """Atomic counter update: read, mutate, write while holding the lock.
+
+        Reading outside the lock and then upserting loses increments when two
+        processes touch the registry at once (the second write starts from a
+        stale record), so the whole cycle happens inside one critical section.
+        """
+        with file_lock(self.root / ".registry.lock"):
+            records = self._read_registry()
+            record = records.get(name)
+            if record is None:
+                record = SkillRecord(
+                    name=name, status=STATUS_ACTIVE, created_at=now_iso()
+                )
+            update(record)
+            records[name] = record
+            self._write_registry(records)
+        return record
+
     def on_retrieve(self, name: str) -> SkillRecord:
         """Increment the retrieval counter when a skill enters a prompt.
 
         Self-healing: an active-dir skill loaded from disk may not be registered
         yet, so a missing record is created as ``active`` rather than dropped.
         """
-        record = self.get(name)
-        if record is None:
-            record = SkillRecord(name=name, status=STATUS_ACTIVE, created_at=now_iso())
-        record.retrievals += 1
-        self._upsert(record)
-        return record
+
+        def update(record: SkillRecord) -> None:
+            record.retrievals += 1
+
+        return self._mutate(name, update)
 
     def on_adopt(self, name: str, success: bool) -> SkillRecord:
         """Backward-compatible alias for an explicit application."""
@@ -350,20 +372,19 @@ class SkillStore:
 
     def on_apply(self, name: str, success: bool | None) -> SkillRecord:
         """Record explicit skill use; retrieval alone never calls this."""
-        record = self.get(name)
-        if record is None:
-            record = SkillRecord(name=name, status=STATUS_ACTIVE, created_at=now_iso())
-        record.applications += 1
-        record.adoptions = record.applications
-        if success is True:
-            record.application_successes += 1
-        elif success is False:
-            record.application_failures += 1
-            record.failures = record.application_failures
-        else:
-            record.unknown_outcomes += 1
-        self._upsert(record)
-        return record
+
+        def update(record: SkillRecord) -> None:
+            record.applications += 1
+            record.adoptions = record.applications
+            if success is True:
+                record.application_successes += 1
+            elif success is False:
+                record.application_failures += 1
+                record.failures = record.application_failures
+            else:
+                record.unknown_outcomes += 1
+
+        return self._mutate(name, update)
 
     # ------------------------------------------------------------------ #
     # Periodic retirement (B6)

@@ -1,34 +1,20 @@
-[execution] backend=direct isolation=none filesystem=host user network=host approval=auto
 [limit] max 20 steps per run
 [step 1/20] asking model...
-Let's look at the workspace first.  → list_files {"path": "."}
-[step 2/20] asking model...
-Let's read files.  → read_file {"path": "calc.py"}
-  → read_file {"path": "test_calc.py"}
-  → read_file {"path": "conftest.py"}
-[step 3/20] asking model...
-The conftest.py looks broken: the docstring seems to have text merged — line "...Putting the repository root..." The docstring has a syntax error maybe? Let's read raw lines. Line "rootdir on ``sys.path``,), but it silently breaks as soon as" — that's odd. It's inside the docstring, so valid but malformed text. Also the docstring appears not to be closed? Let's check: line 1 `"""Pytest configuration ...` then lines ... line 28 is sys.path.insert. Where does the docstring close? Line: " ``prepend`` import mode that usually happens by accident (because pytest puts` ... then "the *test file's* rootdir on ``sys.path``,), but it silently breaks". Then blank, then commands. There's no closing `"""` before `import os`. So the docstring never closes → syntax error! Let's verify.
-
-Run pytest.  → bash {"command": "cd /home/blanca/pirl-demo/repo && python -m pytest -q 2>&1 | tail -30; echo \"---\"; python -m unittest -v test_calc 2>&1 | tail -20"}
-[step 4/20] asking model...
-No bash. Use exec.  → exec {"argv": ["python", "-m", "pytest", "-q"], "reason": "Run the test suite to reproduce the failure"}
-  → exec {"argv": ["python", "-c", "import conftest, sys; print(conftest.__doc__ is not None)"], "reason": "Check conftest syntax"}
-[step 5/20] asking model...
-Tests pass. But there's a syntax error in conftest.py docstring: `assert add(2,3)==5; ..."}==5; ...\"` — theTraceback (most recent call last):
+Traceback (most recent call last):
   File "<frozen runpy>", line 198, in _run_module_as_main
   File "<frozen runpy>", line 88, in _run_code
   File "/home/blanca/pirl/pirl/__main__.py", line 5, in <module>
     raise SystemExit(main())
                      ~~~~^^
-  File "/home/blanca/pirl/pirl/cli.py", line 572, in main
+  File "/home/blanca/pirl/pirl/cli.py", line 681, in main
     return handler(args)
-  File "/home/blanca/pirl/pirl/cli.py", line 511, in _cmd_run
+  File "/home/blanca/pirl/pirl/cli.py", line 556, in _cmd_run
     run = harness.run(agent, spec)
   File "/home/blanca/pirl/pirl/harness.py", line 52, in run
     result = agent.run(spec.task, run_id=run_id)
-  File "/home/blanca/pirl/pirl/agent.py", line 537, in run
+  File "/home/blanca/pirl/pirl/agent.py", line 682, in run
     completion = self._stream_request(wire_messages, tool_specs)
-  File "/home/blanca/pirl/pirl/agent.py", line 356, in _stream_request
+  File "/home/blanca/pirl/pirl/agent.py", line 427, in _stream_request
     return self.client.stream(
            ~~~~~~~~~~~~~~~~~~^
         messages,
@@ -38,34 +24,63 @@ Tests pass. But there's a syntax error in conftest.py docstring: `assert add(2,3
         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     )
     ^
-  File "/home/blanca/pirl/pirl/llm.py", line 228, in stream
-    return _consume_stream(
-        response,
-    ...<2 lines>...
-        mark_emitted=mark_emitted,
+  File "/home/blanca/pirl/pirl/llm.py", line 227, in stream
+    with urllib.request.urlopen(request, timeout=self.timeout) as response:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 487, in open
+    response = self._open(req, data)
+  File "/usr/lib/python3.14/urllib/request.py", line 504, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+                              '_open', req)
+  File "/usr/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.14/urllib/request.py", line 1369, in https_open
+    return self.do_open(http.client.HTTPSConnection, req,
+           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                        context=self._context)
+                        ^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 1321, in do_open
+    h.request(req.get_method(), req.selector, req.data, headers,
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+              encode_chunked=req.has_header('Transfer-encoding'))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/http/client.py", line 1367, in request
+    self._send_request(method, url, body, headers, encode_chunked)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/http/client.py", line 1413, in _send_request
+    self.endheaders(body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/http/client.py", line 1362, in endheaders
+    self._send_output(message_body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/http/client.py", line 1122, in _send_output
+    self.send(msg)
+    ~~~~~~~~~^^^^^
+  File "/usr/lib/python3.14/http/client.py", line 1066, in send
+    self.connect()
+    ~~~~~~~~~~~~^^
+  File "/usr/lib/python3.14/http/client.py", line 1508, in connect
+    self.sock = self._context.wrap_socket(self.sock,
+                ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+                                          server_hostname=server_hostname)
+                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/ssl.py", line 455, in wrap_socket
+    return self.sslsocket_class._create(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        sock=sock,
+        ^^^^^^^^^^
+    ...<5 lines>...
+        session=session
+        ^^^^^^^^^^^^^^^
     )
-  File "/home/blanca/pirl/pirl/llm.py", line 279, in _consume_stream
-    for raw_line in response:
-                    ^^^^^^^^
-  File "/usr/lib/python3.14/http/client.py", line 708, in readline
-    return super().readline(limit)
-           ~~~~~~~~~~~~~~~~^^^^^^^
-  File "/usr/lib/python3.14/http/client.py", line 700, in peek
-    return self._peek_chunked(n)
-           ~~~~~~~~~~~~~~~~~~^^^
-  File "/usr/lib/python3.14/http/client.py", line 738, in _peek_chunked
-    chunk_left = self._get_chunk_left()
-  File "/usr/lib/python3.14/http/client.py", line 584, in _get_chunk_left
-    chunk_left = self._read_next_chunk_size()
-  File "/usr/lib/python3.14/http/client.py", line 544, in _read_next_chunk_size
-    line = self.fp.readline(_MAXLINE + 1)
-  File "/usr/lib/python3.14/socket.py", line 725, in readinto
-    return self._sock.recv_into(b)
-           ~~~~~~~~~~~~~~~~~~~~^^^
-  File "/usr/lib/python3.14/ssl.py", line 1304, in recv_into
-    return self.read(nbytes, buffer)
-           ~~~~~~~~~^^^^^^^^^^^^^^^^
-  File "/usr/lib/python3.14/ssl.py", line 1138, in read
-    return self._sslobj.read(len, buffer)
-           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+    ^
+  File "/usr/lib/python3.14/ssl.py", line 1076, in _create
+    self.do_handshake()
+    ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.14/ssl.py", line 1372, in do_handshake
+    self._sslobj.do_handshake()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^
 KeyboardInterrupt

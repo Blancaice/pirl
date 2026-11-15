@@ -1,5 +1,6 @@
 import json
 
+from pirl.execution import ExecResult, ExecutionInfo
 from pirl.tools import ExecRequest, ExecutionPolicy, ToolRegistry, builtin_tools
 
 
@@ -39,7 +40,7 @@ def test_write_file_escapes_workspace(tmp_path, monkeypatch):
     reg = _registry(tmp_path)
     result = reg.execute("write_file", {"path": str(outside / "evil.txt"), "content": "x"})
     assert result.error != ""
-    assert "escapes workspace" in result.error
+    assert "outside workspace" in result.error
 
 
 def test_search(tmp_path):
@@ -188,3 +189,100 @@ def test_bookkeeping_directory_is_not_model_readable(tmp_path):
     reg = _registry(tmp_path)
     assert "bookkeeping" in reg.execute("read_file", {"path": ".pirl/plan.json"}).error
     assert ".pirl" not in reg.execute("list_files", {"path": "."}).content
+
+def test_bash_cannot_reach_bookkeeping(tmp_path):
+    (tmp_path / ".pirl").mkdir()
+    (tmp_path / ".pirl" / "journal.jsonl").write_text("{}\n", encoding="utf-8")
+    result = _registry(tmp_path).execute("bash", {"command": "cat .pirl/journal.jsonl"})
+    assert "bookkeeping" in result.error
+
+
+def test_bash_is_not_advertised_when_disabled(tmp_path):
+    reg = ToolRegistry(tmp_path, builtin_tools(), policy=ExecutionPolicy(allow_bash=False))
+    assert "bash" not in {spec.name for spec in reg.specs()}
+
+def test_custom_backend_receives_bash_as_argv(tmp_path):
+    class Backend:
+        info = ExecutionInfo("docker", "container", "container", "container")
+
+        def __init__(self):
+            self.requests = []
+
+        def execute(self, request):
+            self.requests.append(request)
+            return ExecResult(0, stdout="from-backend", execution_scope="docker")
+
+    backend = Backend()
+    reg = ToolRegistry(tmp_path, builtin_tools(), executor=backend)
+    result = reg.execute("bash", {"command": "echo hi"})
+    assert result.error == ""
+    assert result.content == "from-backend"
+    assert backend.requests[0].argv[1] == "-c"
+    assert backend.requests[0].argv[2] == "echo hi"
+
+def test_read_roots_are_readable_but_not_writable(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    active = tmp_path / "store" / "active"
+    skill_dir = active / "foo"
+    skill_dir.mkdir(parents=True)
+    skill = skill_dir / "SKILL.md"
+    skill.write_text("body", encoding="utf-8")
+
+    reg = ToolRegistry(ws, builtin_tools(), read_roots=(active,))
+    assert reg.execute("read_file", {"path": str(skill)}).error == ""
+    denied = reg.execute("write_file", {"path": str(skill), "content": "x"})
+    assert "read-only root" in denied.error
+
+
+def test_project_skill_root_does_not_expose_the_rest_of_bookkeeping(tmp_path):
+    skill_dir = tmp_path / ".pirl" / "skills" / "active" / "foo"
+    skill_dir.mkdir(parents=True)
+    skill = skill_dir / "SKILL.md"
+    skill.write_text("body", encoding="utf-8")
+    (tmp_path / ".pirl" / "sessions").mkdir()
+    (tmp_path / ".pirl" / "sessions" / "j.jsonl").write_text("{}", encoding="utf-8")
+
+    reg = ToolRegistry(
+        tmp_path, builtin_tools(), read_roots=(tmp_path / ".pirl" / "skills",)
+    )
+    assert reg.execute("read_file", {"path": str(skill)}).error == ""
+    assert "bookkeeping" in reg.execute(
+        "read_file", {"path": ".pirl/sessions/j.jsonl"}
+    ).error
+
+
+def test_bash_reads_a_skill_root_but_cannot_write_it(tmp_path):
+    active = tmp_path / "store" / "active"
+    skill_dir = active / "foo"
+    skill_dir.mkdir(parents=True)
+    skill = skill_dir / "SKILL.md"
+    skill.write_text("body", encoding="utf-8")
+
+    reg = ToolRegistry(tmp_path, builtin_tools(), read_roots=(active,))
+    assert reg.execute("bash", {"command": f"cat {skill}"}).error == ""
+    assert "read-only root" in reg.execute(
+        "bash", {"command": f"echo x > {skill}"}
+    ).error
+
+
+def test_bash_cannot_reach_bookkeeping_by_absolute_path(tmp_path):
+    (tmp_path / ".pirl").mkdir()
+    (tmp_path / ".pirl" / "journal.jsonl").write_text("{}", encoding="utf-8")
+    result = _registry(tmp_path).execute(
+        "bash", {"command": f"cat {tmp_path}/.pirl/journal.jsonl"}
+    )
+    assert "bookkeeping" in result.error
+
+
+def test_run_history_tools_are_not_advertised(tmp_path):
+    reg = _registry(tmp_path)
+    advertised = {spec.name for spec in reg.specs()}
+    assert not {"list_runs", "read_run", "search_history"} & advertised
+    # The host keeps them for the CLI and for tests.
+    assert reg.execute("list_runs", {}).error == ""
+
+def test_redirection_to_dev_null_is_allowed(tmp_path):
+    reg = _registry(tmp_path)
+    assert reg.execute("bash", {"command": "ls 2>/dev/null; echo done"}).error == ""
+    assert reg.execute("bash", {"command": "ls >/dev/null 2>&1"}).error == ""

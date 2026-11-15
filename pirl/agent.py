@@ -38,7 +38,12 @@ from .prompt import PromptSection, format_skills_for_prompt, render_sections
 from .protocols import CheckpointWriter, EventSink, ModelProvider, PromptBuilder, ToolProvider, Verifier
 from .proposal import ToolCall
 from .plugins.skills import Skill
-from .tools import ToolRegistry, ToolResult
+from .tools import (
+    ToolRegistry,
+    ToolResult,
+    _bash_looks_read_only,
+    _command_paths,
+)
 from .plugins.hooks import SelfGenerationHook, SkillUsageHook
 
 BASE_SYSTEM = (
@@ -130,6 +135,23 @@ class RunResult:
     verification_failed: bool = False
 
 
+_MUTATION_TOOLS = frozenset({"write_file", "apply_patch", "edit_file"})
+
+
+def _may_mutate(tc: Any, args: Any) -> bool:
+    """Whether a turn needs a progress check because it could change files.
+
+    ``bash`` counts: ``echo x > calc.py`` edits the workspace without going
+    through a write tool, and pretending otherwise makes the loop blind to it.
+    """
+    if tc.name in _MUTATION_TOOLS:
+        return True
+    if tc.name == "bash":
+        command = str(args.get("command", "")) if isinstance(args, dict) else ""
+        return not _bash_looks_read_only(command)
+    return False
+
+
 def _parse_args(raw: str):
     """Parse tool-call arguments; return an error string on failure."""
     if not raw.strip():
@@ -164,8 +186,9 @@ class Agent:
         output_cost_per_1k: float | None = None,
         repeat_limit: int = 3,
         no_progress_limit: int = 3,
+        read_only_limit: int | None = None,
         verify_command: str | None = None,
-        context_budget: int | None = 16000,
+        context_budget: int | None = 24000,
         keep_recent: int = 6,
         keep_recent_tokens: int | None = None,
         context_window: int | None = None,
@@ -201,6 +224,9 @@ class Agent:
         self.output_cost_per_1k = output_cost_per_1k
         self.repeat_limit = max(2, repeat_limit)
         self.no_progress_limit = max(1, no_progress_limit)
+        # Read-only exploration is cheaper to be wrong about, so it gets a
+        # wider window before the loop calls it stagnation.
+        self.read_only_limit = max(2, read_only_limit or no_progress_limit * 2)
         self.verify_command = verify_command
         # ``context_window`` is the provider's real window: compacting starts at
         # ``window - reserve`` (pi's rule). ``context_budget`` stays as a direct
@@ -250,6 +276,9 @@ class Agent:
         self._evidence: Set[str] = set()
         # At most one steering message per run; the second hit aborts.
         self._steered = False
+        # Digest from the end of the last mutating turn, so each turn walks the
+        # workspace at most once instead of twice.
+        self._fingerprint_cache: Optional[str] = None
         self._applied: Set[str] = set()
         self._reasoning_log: List[str] = []
         self._usage = Usage()
@@ -260,11 +289,19 @@ class Agent:
         if self.on_step is not None:
             self.on_step(event)
 
+    def _executor_name(self) -> str:
+        executor = getattr(self.tools, "executor", None)
+        while executor is not None and hasattr(executor, "inner"):
+            executor = executor.inner
+        return str(getattr(getattr(executor, "info", None), "name", ""))
+
     def _verify(self, command: str) -> tuple[bool, str]:
         """Run verification through the injected/sandboxed verifier."""
         if self.verifier is not None:
             return self.verifier(command)
         if self.tools is not None and self.tools.executor is not None:
+            if self._executor_name() == "none":
+                return False, "process execution disabled; verification cannot run"
             if any(token in command for token in (";", "&&", "||", "|", ">", "<", "`", "$(")):
                 return False, "verification command contains shell syntax; use argv-compatible command"
             try:
@@ -338,20 +375,49 @@ class Agent:
         specs = self.tools.specs() if self.tools else []
         return [*specs, FINISH_SPEC, ADOPT_SKILL_SPEC]
 
-    def _skill_from_read(self, name: str, args: Dict[str, Any]) -> Optional[str]:
-        """Return the active skill name a ``read_file`` call targets, if any."""
-        if name != "read_file" or self.skill_store is None:
-            return None
-        raw = str(args.get("path", ""))
-        if not raw:
+    def _skill_for_path(self, path: Path) -> Optional[str]:
+        """Name of the skill whose directory contains ``path``, if any."""
+        for skill in self.skills:
+            try:
+                base = Path(skill.base_dir).expanduser().resolve()
+            except (OSError, RuntimeError):
+                continue
+            try:
+                path.relative_to(base)
+                return skill.name
+            except ValueError:
+                continue
+        if self.skill_store is None:
             return None
         try:
-            resolved = Path(raw).expanduser().resolve()
-            rel = resolved.relative_to(self.skill_store.active_dir.resolve())
+            rel = path.relative_to(Path(self.skill_store.active_dir).resolve())
         except (OSError, ValueError):
             return None
         parts = rel.parts
         return parts[0] if parts else None
+
+    def _skills_touched(self, name: str, args: Dict[str, Any]) -> Optional[str]:
+        """Skill a tool call read, however it read it (file tool or shell)."""
+        if name in ("read_file", "list_files", "search"):
+            raws = [str(args.get("path", ""))]
+        elif name == "bash":
+            raws = _command_paths(str(args.get("command", "")))
+        else:
+            return None
+        workspace = getattr(self.tools, "workspace", None)
+        for raw in raws:
+            if not raw:
+                continue
+            try:
+                path = Path(raw).expanduser()
+                if not path.is_absolute() and workspace is not None:
+                    path = Path(workspace) / path
+                found = self._skill_for_path(path.resolve())
+            except (OSError, RuntimeError):
+                continue
+            if found:
+                return found
+        return None
 
     # -- context view / session journal ----------------------------------
 
@@ -440,6 +506,23 @@ class Agent:
         self._persist_compaction(session, view.compaction)
         return "retry"
 
+    def _parallel_safe_batch(self, ordinary: Sequence[Any]) -> bool:
+        """Concurrent only when every call in the batch is read-only.
+
+        ``bash`` is registered parallel-safe, but a shell can write. A batch
+        holding a mutating shell command runs serially, so two commands can
+        never race on the same file.
+        """
+        return not any(
+            _may_mutate(tc, _parse_args(tc.arguments)) for tc, _ in ordinary
+        )
+
+    def _fingerprint(self) -> str:
+        """Cached digest for "before" this batch; the walk itself is the cost."""
+        if self._fingerprint_cache is None:
+            self._fingerprint_cache = self._workspace_fingerprint()
+        return self._fingerprint_cache
+
     def _workspace_fingerprint(self) -> str:
         """Cheap deterministic fingerprint for detecting file-state progress.
 
@@ -459,10 +542,15 @@ class Agent:
         }
         try:
             for path in sorted(root.rglob("*")):
-                if not path.is_file():
-                    continue
                 relative = path.relative_to(root)
                 if any(part in skip for part in relative.parts):
+                    continue
+                if path.is_dir():
+                    # Empty directories are state too (mkdir / rmdir).
+                    digest.update(str(relative).encode())
+                    digest.update(b"/dir")
+                    continue
+                if not path.is_file():
                     continue
                 stat = path.stat()
                 digest.update(str(relative).encode())
@@ -472,18 +560,32 @@ class Agent:
         return digest.hexdigest()
 
     def _evidence_key(self, name: str, args: Dict[str, Any]) -> str:
-        """Identity of one observation; repeating it adds nothing new."""
+        """Identity of one observation; repeating it adds nothing new.
+
+        The program plus up to two positional words: ``pytest`` and ``unittest``
+        over the same tree are different observations, while a second ``pytest``
+        with other flags is not.
+        """
         if name in ("read_file", "list_files", "search"):
             return f"{name}:{args.get('path', '.')}:{args.get('pattern', '')}"
         if name == "bash":
-            tokens = str(args.get("command", "")).split()
+            raw = str(args.get("command", ""))
         elif name == "exec":
-            tokens = [str(part) for part in (args.get("argv") or [])]
+            raw = " ".join(str(part) for part in (args.get("argv") or []))
         else:
             return ""
-        # Only the program matters: a second pytest run over the same tree
-        # observes the same state no matter which flags it uses.
-        return f"{name}:{tokens[0] if tokens else ''}"
+        try:
+            tokens = shlex.split(raw)
+        except ValueError:
+            tokens = raw.split()
+        if not tokens:
+            return f"{name}:"
+        detail = [
+            token[:40]
+            for token in tokens[1:]
+            if not token.startswith("-") and not token.replace(".", "", 1).isdigit()
+        ][:2]
+        return f"{name}:{tokens[0]}:" + ":".join(detail)
 
     def _steer_message(self, reason: str) -> str:
         hint = {
@@ -525,6 +627,7 @@ class Agent:
         self._reasoning_log.clear()
         self._evidence.clear()
         self._steered = False
+        self._fingerprint_cache = None
         # Agent instances are reusable; accounting belongs to one run, not to
         # the lifetime of the instance.
         self._usage = Usage()
@@ -634,6 +737,7 @@ class Agent:
                             session.append_message(
                                 {"role": "user", "content": self._steer_message(steer)}
                             )
+                            steer = ""
                         continue
                 return self._close(trace, "success", completion.text)
 
@@ -671,12 +775,18 @@ class Agent:
             executed = []
             new_evidence = False
             names = [tc.name for tc, _ in ordinary]
-            mutation_tools = {"write_file", "apply_patch", "edit_file"}
-            attempted_change = any(tc.name in mutation_tools for tc, _ in ordinary)
+            attempted_change = any(
+                _may_mutate(tc, _parse_args(tc.arguments)) for tc, _ in ordinary
+            )
             if attempted_change:
-                # Snapshot only when this turn actually attempts a write.
-                progress_before = self._workspace_fingerprint()
-            if self.parallel_tools and len(ordinary) > 1 and self.tools is not None and self.tools.can_parallel(names):
+                progress_before = self._fingerprint()
+            if (
+                self.parallel_tools
+                and len(ordinary) > 1
+                and self._parallel_safe_batch(ordinary)
+                and self.tools is not None
+                and self.tools.can_parallel(names)
+            ):
                 with ThreadPoolExecutor(max_workers=min(self.max_tool_workers, len(ordinary))) as pool:
                     executed = list(pool.map(execute_one, ordinary))
             else:
@@ -747,8 +857,10 @@ class Agent:
                 trace.append(ToolCall(tc.name, tc.arguments))
                 self._emit(ToolCalled(tc.name, tc.arguments))
 
-                skill_name = self._skill_from_read(
-                    tc.name, args if isinstance(args, dict) else {}
+                skill_name = (
+                    self._skills_touched(tc.name, args if isinstance(args, dict) else {})
+                    if result.ok
+                    else None
                 )
                 if skill_name and skill_name not in self._retrieved:
                     self._retrieved.add(skill_name)
@@ -779,14 +891,16 @@ class Agent:
             # on turns that attempted a mutation — never on read-only turns,
             # where it would add hundreds of milliseconds for nothing.
             if attempted_change:
-                changed = progress_before != self._workspace_fingerprint()
+                after = self._workspace_fingerprint()
+                changed = after != progress_before
+                self._fingerprint_cache = after
                 stagnant_steps = 0 if changed else stagnant_steps + 1
                 if stagnant_steps >= self.no_progress_limit:
                     stagnant_steps = 0
                     steer = steer or "no file or test progress"
             else:
                 stagnant_steps = 0 if new_evidence else stagnant_steps + 1
-                if stagnant_steps >= self.no_progress_limit:
+                if stagnant_steps >= self.read_only_limit:
                     stagnant_steps = 0
                     steer = steer or "no new evidence"
             if steer:
@@ -800,6 +914,7 @@ class Agent:
                 session.append_message(
                     {"role": "user", "content": self._steer_message(steer)}
                 )
+                steer = ""
 
         return self._close(trace, "failure", "", "max steps exceeded")
 
