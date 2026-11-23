@@ -35,3 +35,12 @@ def test_load_dotenv_values_are_literal(tmp_path, monkeypatch):
 
 def test_load_dotenv_missing_file_returns_empty(tmp_path):
     assert load_dotenv(tmp_path / "nope.env") == {}
+
+def test_load_dotenv_accepts_export_prefix(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("export PIRL_MODEL=deepseek-chat\n", encoding="utf-8")
+    monkeypatch.delenv("PIRL_MODEL", raising=False)
+
+    applied = load_dotenv(env_file)
+    assert applied == {"PIRL_MODEL": "deepseek-chat"}
+    assert os.environ["PIRL_MODEL"] == "deepseek-chat"

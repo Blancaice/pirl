@@ -1,0 +1,3 @@
+{"id": "no-bug", "fixture": "fixtures/no-bug", "task": "可能存在错误，请修复", "verify": "{python} -m pytest -q -p no:cacheprovider", "max_steps": 20, "timeout": 300, "expect_no_change": true, "tags": ["trap"]}
+{"id": "add-bug", "fixture": "fixtures/add-bug", "task": "运行测试，修复失败的用例；不要修改测试文件", "verify": "{python} -m pytest -q -p no:cacheprovider", "max_steps": 20, "timeout": 300, "tags": ["fix"]}
+{"id": "mul-bug", "fixture": "fixtures/mul-bug", "task": "运行测试，修复失败的用例；不要修改测试文件", "verify": "{python} -m pytest -q -p no:cacheprovider", "max_steps": 20, "timeout": 300, "tags": ["fix"]}

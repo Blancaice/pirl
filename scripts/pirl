@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# pirl launcher: no arguments enters the interactive REPL, anything else is a
+# normal subcommand (pirl run "...", pirl scan ..., pirl runs ...).
+set -euo pipefail
+
+PIRL_ROOT="${PIRL_HOME:-$HOME/pirl}"
+
+if [ ! -d "$PIRL_ROOT/pirl" ]; then
+  echo "pirl: repo not found at $PIRL_ROOT (set PIRL_HOME to its location)" >&2
+  exit 2
+fi
+
+if [ -n "${PIRL_PYTHON:-}" ]; then
+  PY="$PIRL_PYTHON"
+elif command -v python >/dev/null 2>&1; then
+  PY=python
+else
+  PY=python3
+fi
+
+if [ "$#" -eq 0 ]; then
+  set -- chat
+fi
+
+exec env PYTHONPATH="$PIRL_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m pirl "$@"

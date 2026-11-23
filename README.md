@@ -30,10 +30,13 @@ pirl/
 ├── run_memory.py    # 跨 run 记忆(追加 section,不碰 persona)
 ├── redaction.py     # 凭据形态字符串脱敏(journal 与 run record 共用)
 ├── locking.py       # fcntl 建议锁(skill-registry.json 的读-改-写)
+├── render.py        # 终端渲染:轻量 markdown + 思考/动作/结果样式
+├── sandbox.py       # bubblewrap 沙箱(workspace-write + 只读根 + 可选 netns)
+├── eval/            # 评测驱动:任务清单 + fixtures + run_eval.py
 ├── env.py           # 最小 .env 加载(不覆盖已 export 的变量,值按字面量)
 ├── ui.py            # ui.confirm / ui.select(TTY 感知,非交互回退)
 └── __main__.py      # CLI(scan / prompt / expand / init / ls / activate / retire / reject / review / verify / run)
-tests/               # pytest 测试(295 个用例)
+tests/               # pytest 测试(325 个用例)
 ```
 
 ## 运行时增强
@@ -46,7 +49,7 @@ tests/               # pytest 测试(295 个用例)
   `run` 打到 stderr(需推理模型,如 DeepSeek `deepseek-reasoner`)。
 - **跨 run 记忆**:`<cwd>/.pirl/last-run.md` 记录上一次 outcome+答复,下次作为
   `memory` section 注入,治"重复劳动"。
-- **`.env` 加载**:`run` 启动时 `load_dotenv()`,已 export 的变量优先、值不展开。
+- **`.env` 加载**:`run` / `chat` 启动时依次查找 **当前目录 → `--cwd` 工作区 → pirl 仓库根** 的 `.env`(先到先得,已 export 的变量最优先);支持 `export KEY=VALUE` 写法,值按字面量、不做变量展开。
 - **项目级 skill**:`run` 除 `~/.pirl/skills/active` 外也扫 `<cwd>/.pirl/skills`(按名去重)。
 - **LLM 重试**:429/5xx/超时指数退避 + 抖动,尊重 `Retry-After`。
 - **确定性验证**:`run --verify "python -m pytest"` 在任务后用退出码判定成败。
@@ -100,12 +103,33 @@ draft ──验证通过──▶ candidate ──人工激活──▶ active �
 
 ## 运行
 
+一行进入交互模式（装一次启动器，之后在任何仓库里 `pirl` 即可）：
+
 ```bash
-# 依赖仅 PyYAML
-pip install -r requirements.txt
+cp ~/pirl/scripts/pirl ~/.local/bin/pirl && chmod +x ~/.local/bin/pirl
+
+cd ~/your-repo && pirl            # == pirl chat，cwd 就是当前目录
+pirl run "修复测试" --cwd .       # 其它子命令照常用
+```
+
+不装启动器也行：`python -m pirl` 无参数等于 `pirl chat`。启动器支持 `PIRL_HOME` 覆盖仓库位置（默认 `~/pirl`）。
+
+```bash
+# 依赖仅 PyYAML；用 uv 一条命令建环境（推荐）
+#   一次性安装 uv: curl -LsSf https://astral.sh/uv/install.sh | sh
+uv sync --group dev            # .venv = PyYAML + pytest
+uv run python -m pytest -q     # 325 passed
+
+# 评测依赖（重：datasets + swebench，会拉一堆包）
+uv sync --group dev --group eval
+
+# 不用 uv 的话
+pip install -r requirements.txt -r requirements-dev.txt
+# 评测再加
+pip install -r requirements-eval.txt
 
 # 测试
-python -m pytest -q          # 295 passed
+python -m pytest -q          # 325 passed
 
 # ---- Part A ----
 python -m pirl scan <dir>                 # 发现 skill
@@ -124,6 +148,66 @@ python -m pirl runs --cwd <dir>            # 列出 run
 python -m pirl show <run_id> --cwd <dir>   # 打印完整 run record(已脱敏)
 python -m pirl search <query> --cwd <dir>  # 按任务/答复/轨迹检索
 ```
+
+## 交互模式(chat)
+
+`run` 是一次性任务；想在自己的仓库里边聊边改，用 `chat`：
+
+```bash
+cd ~/pirl
+python -m pirl chat --cwd /path/to/your/repo
+```
+
+- 默认在 bwrap 沙箱里执行（默认断网，并隐藏宿主的 home/root 等凭据目录）；没有 bwrap 时拒绝执行，需显式使用 `--allow-unsafe-execution` 或 `--executor direct`
+- 三种输出在视觉上分开：**思考**是灰色斜体 `⋯` 行、**动作**是青色 `⏺ bash {...}`、**结果**是 `⎿ ✓/✗` 一行，**答复正文**走 markdown 渲染
+- markdown 渲染：标题 `▌`、列表 `•`、行内代码黄色、代码块 `╭─/│/╰─`、引用与分隔线;只在 TTY 下启用(`NO_COLOR=1` 关闭,管道/重定向时自动退化为纯文本)
+- 命令：`/help` `/skills` `/cwd` `/new` `/exit`；Ctrl-C 取消当前轮，不会退出
+- 每轮都过一个 `pirl>` 提示符，Agent 和 session 在轮之间复用（对话有上下文）
+- `--session <path>` 续跑已有会话；`--max-steps` 默认 20，`--no-bash` 可关执行
+- 和 `run` 共用同一套系统提示、技能库、工具、循环守卫；**不含自生成闭环**（避免聊天过程中往候选池里写技能）
+
+## 评测
+
+`eval/run_eval.py` 是评测驱动：每个 trial 一个独立工作区 + 一个独立的 `python -m pirl run` 进程，
+用任务自带的 verify 命令打分（驱动不 import Agent，测的是 CLI 真实入口）。
+
+```bash
+# 内置 3 个任务:一个无 bug 陷阱 + 两个注入 bug
+python -m eval.run_eval eval/tasks.jsonl
+
+# 只跑陷阱题,跑 3 次
+python -m eval.run_eval eval/tasks.jsonl --only trap --trials 3
+
+# 自己的任务集
+python -m eval.run_eval my-tasks.jsonl --workdir /tmp/pirl-eval
+```
+
+打分口径：
+
+- **resolved** = agent 进程退出码 0 **且** 独立跑一遍 verify 通过（只看 verify 会把"没跑完"也算成解决）；
+- **false_fix** = `expect_no_change` 的任务里工作区被改动（反谄媚指标）；
+- 每行还记录 steps / tokens / cost / 墙钟时间，汇总给出 resolve_rate、false_fix_rate、p50/p95。
+
+隔离：每个 trial 独立 `HOME` + `PIRL_SKILLS_ROOT`，自生成写不进真实 `~/.pirl/skills`；工作区从 fixture 拷贝或 `git clone`。
+任务清单字段、产物布局和已知限制见 `eval/README.md`。
+
+### SWE-bench(官方口径)
+
+```bash
+pip install datasets swebench
+
+# 1) pirl 产 patch(先 1 题验证环境,再 10 题)
+python -m eval.swebench --limit 1  --out predictions.jsonl
+python -m eval.swebench --limit 10 --out predictions.jsonl
+
+# 2) 官方 harness 打分(需要 docker,会构建每题镜像)
+python -m swebench.harness.run_evaluation \
+  --dataset_name SWE-bench/SWE-bench_Lite \
+  --predictions predictions.jsonl --max_workers 4 --run_id pirl-lite-10
+```
+
+`test_patch` 由 harness 在打分时应用,agent 全程看不到;`--instance-id` 可只跑单题,
+`--jsonl` 可复用提前落盘的数据集。
 
 ## 编程接口
 
@@ -210,23 +294,31 @@ python -m pirl run "review the implementation" --cwd /path/to/repo --executor no
 # python -m pirl run "fix tests" --executor rust --approval auto
 ```
 
-### 可插拔执行层
+### 执行层与沙箱
 
-模型只调用一个执行工具:`bash({"command": "..."})`。`exec({"argv": [...]})` 仍是
-宿主内部通道(验证器、第三方插件、`--executor` 的 argv 入口),但不再出现在模型的工具表里。
-选中 `rust`/`none` 后端时,`bash` 会被包装成 `bash -c <command>` 走同一个执行器,所以
-换后端/禁用执行对模型是真实生效的。执行位置和外围控制由
-`Executor` 插件决定；内置 `direct` 直接使用宿主用户权限，`none` 禁止进程执行，
-设置 `PIRL_EXECUTOR` 后还可选择 `rust`。`PolicyExecutor`、`ApprovalExecutor` 和
-`AuditExecutor` 是可组合中间件。
+模型只调用一个执行工具 `bash({"command": ...})`；`exec({"argv": [...]})` 仍是宿主内部
+通道（验证器、插件），不出现在工具表里。默认 `--executor auto`：**有 bubblewrap 就用
+bwrap 沙箱**，没有就拒绝执行；`--executor sandbox` 强制要求沙箱
+（缺 bwrap 直接退出）。
 
-**边界说明**：`direct` 不提供隔离，`--approval` / `PolicyExecutor` 只作用于后端托管执行
-（`rust`、docker、ssh 等插件）；默认的宿主 `bash` 不经过它们，所以默认配置下并没有
-"审批"这一步。`ExecutionPolicy` 是命令文本上的词法护栏（`python -c "shutil.rmtree(...)"`
-这类总能绕开），路径检查同理：绝对路径按 `resolve()` 后的真实路径比对工作区，但符号
-链接、shell 变量仍可能越界。要真隔离只有一条路——`--executor rust` 或自建容器/远程后端。
-执行拓扑（backend、isolation、文件系统/网络边界、审批模式）只写入 run record，不再打印
-到 stderr。
+bwrap 后端（`pirl/sandbox.py`）的实际边界：
+
+- `/` 只读挂载，**只有 workspace 可写**——`touch /etc/x` 得到 `Read-only file system`；
+- 私有 `/tmp`：每个 workspace 一个 `.pirl/sandbox-tmp`，命令之间持久，但不暴露宿主 `/tmp`；
+- 独立 mount/PID namespace + `--die-with-parent`，超时一并清理；
+- **网络默认关闭**；只有 `PIRL_SANDBOX_NETWORK=1` 才显式开启，或使用
+  `--no-network` 强制 `--unshare-net`；
+- 技能只读根（全局 `~/.pirl/skills/active`、项目 `.pirl/skills`）按需 ro-bind，
+  所以 `bash cat <skill>` 仍可读。
+
+其余后端：`direct` 是宿主权限（旧行为，`--executor direct` 显式选择）；`none` 禁止执行；
+`PIRL_EXECUTOR` 可选 `rust`（argv-only + rlimit + netns，不做文件系统隔离）；docker/ssh 等
+第三方后端走 entry point，`--executor <name>` 显式加载。
+
+**仍需注意**：`ExecutionPolicy` 只是命令文本上的词法护栏（`python -c "shutil.rmtree(...)"`
+能绕），作用是防手滑；真正的写入边界来自 bwrap 的内核挂载。`--approval` 只作用于后端
+托管执行，沙箱里默认 `auto`（不逐条确认），宿主 `direct` 下默认 `on-request`。
+执行拓扑（backend/isolation/文件系统/网络/审批）写入 run record，不打印横幅。
 
 第三方包可以通过 Python entry point 注册执行器：
 

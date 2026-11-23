@@ -338,3 +338,22 @@ def test_self_gen_called_at_end(tmp_path):
     result = agent.run("task")
     assert result.outcome == "success"
     assert calls == [([], "success")]
+
+def test_tool_finished_event_carries_the_result(tmp_path):
+    from pirl.agent import ToolFinished
+
+    events = []
+    agent = _agent(
+        tmp_path,
+        [
+            Completion("", [ToolCall("list_files", '{"path": "."}', "c1")]),
+            Completion("done", []),
+        ],
+        on_step=events.append,
+    )
+    agent.run("x")
+    finished = [event for event in events if isinstance(event, ToolFinished)]
+    assert finished
+    assert finished[0].name == "list_files"
+    assert finished[0].ok is True
+    assert finished[0].preview

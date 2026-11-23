@@ -37,6 +37,10 @@ class RunRecord:
     outcome: str
     answer: str
     started_at: str
+    finished_at: str = ""
+    steps: int = 0
+    verify_command: str = ""
+    verified: Optional[bool] = None
     trace: List[Dict[str, str]] = field(default_factory=list)
     usage: Dict[str, int] = field(default_factory=dict)
     git: Optional[Dict[str, Any]] = None  # pre-run git snapshot (branch/head/dirty)
@@ -50,6 +54,10 @@ class RunRecord:
             outcome=str(d.get("outcome", "")),
             answer=str(d.get("answer", "")),
             started_at=str(d.get("started_at", "")),
+            finished_at=str(d.get("finished_at", "")),
+            steps=int(d.get("steps", 0) or 0),
+            verify_command=str(d.get("verify_command", "")),
+            verified=d.get("verified") if isinstance(d.get("verified"), bool) else None,
             trace=[
                 {str(k): str(v) for k, v in t.items()}
                 for t in (d.get("trace") or [])

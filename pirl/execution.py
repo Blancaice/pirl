@@ -27,6 +27,7 @@ class ExecRequest:
     timeout_seconds: int = 60
     env: Mapping[str, str] | None = None
     approved_by_host: bool = False
+    read_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)

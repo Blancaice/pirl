@@ -106,7 +106,14 @@ def _record_from_dict(payload: dict) -> SkillRecord:
 
 
 def default_store_root() -> Path:
-    """Default skills store root: ``~/.pirl/skills``."""
+    """Default skills store root: ``$PIRL_SKILLS_ROOT`` or ``~/.pirl/skills``.
+
+    The env override exists so an evaluation run (or a test harness) can point
+    the store at a throwaway directory instead of the user's real skill pool.
+    """
+    override = os.environ.get("PIRL_SKILLS_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path.home() / CONFIG_DIR_NAME / "skills"
 
 

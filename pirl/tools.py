@@ -242,7 +242,11 @@ class ToolRegistry:
             return _bash(args, self._context, timeout)
         shell = shutil.which("bash") or os.environ.get("SHELL") or "/bin/sh"
         request = ExecRequest(
-            (shell, "-c", command), self.workspace, str(args.get("reason", "")), timeout
+            (shell, "-c", command),
+            self.workspace,
+            str(args.get("reason", "")),
+            timeout,
+            read_roots=self.path_policy.read_roots,
         )
         try:
             return _render_exec(self.executor.execute(request))

@@ -96,6 +96,23 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("query")
     search.add_argument("--cwd", default=".")
 
+    chat = sub.add_parser("chat", help="interactive REPL over the agent loop")
+    chat.add_argument("--cwd", default=".")
+    chat.add_argument("--max-steps", type=int, default=TEMP_MAX_STEPS)
+    chat.add_argument("--verify", default=None, help="gate finish(success=true) on this command")
+    chat.add_argument("--no-bash", action="store_true", help="disable shell execution")
+    chat.add_argument(
+        "--no-network",
+        action="store_true",
+        help="sandbox only: cut network access (default already disabled)",
+    )
+    chat.add_argument(
+        "--allow-unsafe-execution",
+        action="store_true",
+        help="allow chat to run without bubblewrap (host permissions)",
+    )
+    chat.add_argument("--session", default=None, help="resume an existing session JSONL")
+
     run = sub.add_parser("run", help="run one task in a workspace")
     run.add_argument("task")
     run.add_argument("--cwd", default=".")
@@ -129,17 +146,29 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--executor",
-        default="direct",
-        help="execution backend plugin name (built-ins: direct, none; rust when PIRL_EXECUTOR is set)",
+        default="auto",
+        help=(
+            "execution backend: auto (bwrap sandbox, fail if unavailable), "
+            "sandbox (bwrap, fail if unavailable), direct, none, rust, or a plugin name"
+        ),
+    )
+    run.add_argument(
+        "--no-network",
+        action="store_true",
+        help="sandbox only: cut network access (default already disabled)",
+    )
+    run.add_argument(
+        "--allow-unsafe-execution",
+        action="store_true",
+        help="allow --executor auto to fall back to direct host execution",
     )
     run.add_argument(
         "--approval",
         choices=["on-request", "auto", "never"],
-        default="on-request",
+        default=None,
         help=(
-            "approval policy for backend-mediated execution (rust/plugins). The "
-            "host `direct` backend runs bash itself, so this does not gate the "
-            "default shell tool and is not a sandbox"
+            "approval policy for backend-mediated execution (default: auto inside "
+            "the sandbox, on-request for host execution); not a sandbox by itself"
         ),
     )
     run.add_argument(
@@ -346,15 +375,305 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+_CHAT_COMMANDS = {
+    "/help": "help",
+    "/?": "help",
+    "/exit": "exit",
+    "/quit": "exit",
+    "/new": "new",
+    "/skills": "skills",
+    "/cwd": "cwd",
+}
+
+
+def _load_environment(workspace, *, package_root=None) -> list:
+    """Load ``.env`` from the launch dir, the task workspace, and the checkout.
+
+    ``pirl`` is usually started from the repository under work, so a single
+    ``.env`` next to the pirl checkout must not require ``cd ~/pirl``. Keys
+    already present in the environment (or in an earlier file) win.
+    """
+    from pathlib import Path
+
+    from .env import load_dotenv
+
+    root = (
+        Path(package_root).expanduser()
+        if package_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    candidates = [Path.cwd() / ".env", Path(workspace) / ".env", root / ".env"]
+    for path in candidates:
+        load_dotenv(path)
+    return candidates
+
+
+def _chat_command(line: str) -> tuple[str, str]:
+    """Classify one REPL line: (kind, payload). ``kind`` is prompt or a command."""
+    stripped = line.strip()
+    if not stripped.startswith("/"):
+        return "prompt", stripped
+    name, _, rest = stripped.partition(" ")
+    return _CHAT_COMMANDS.get(name, "unknown"), rest.strip()
+
+
+def _render_chat_event(event: object, *, color: bool = True) -> str:
+    from .agent import FinishCalled, ToolCalled, ToolFinished
+    from .render import finish_line, result_line, tool_line
+
+    match event:
+        case ToolCalled(name, arguments):
+            return tool_line(name, arguments, enabled=color)
+        case ToolFinished(name, ok, preview):
+            return result_line(ok, preview, enabled=color)
+        case FinishCalled(arguments):
+            return finish_line(arguments[:200], enabled=color)
+        case _:
+            return ""
+
+
+def _cmd_chat(args: argparse.Namespace) -> int:
+    import time
+    from pathlib import Path
+
+    from .agent import Agent
+    from .llm import LLMConfigError, LLMError, client_from_env
+    from .plugins.memory import read_memory
+    from .plugins.skills import discover_skills
+    from .render import (
+        MarkdownRenderer,
+        paint,
+        status_line,
+        thinking_prefix,
+        thinking_text,
+    )
+    from .sandbox import BwrapExecutor, sandbox_network_enabled
+    from .session import SessionManager, default_session_path
+    from .tools import ExecutionPolicy, ToolRegistry, builtin_tools
+
+    workspace = Path(args.cwd).expanduser().resolve()
+    if not workspace.is_dir():
+        print(f"pirl: not a directory: {workspace}", file=sys.stderr)
+        return 2
+    env_candidates = _load_environment(workspace)
+    try:
+        client = client_from_env()
+    except LLMConfigError as error:
+        print(f"pirl: {error}", file=sys.stderr)
+        print("set PIRL_BASE_URL / PIRL_API_KEY / PIRL_MODEL (see README)", file=sys.stderr)
+        print(
+            "looked for .env in: "
+            + ", ".join(str(path) for path in env_candidates),
+            file=sys.stderr,
+        )
+        return 2
+
+    store = SkillStore()
+    skills = list(store.load_active_skills().skills)
+    known = {skill.name for skill in skills}
+    for skill in discover_skills(workspace / ".pirl" / "skills", "project").skills:
+        if skill.name not in known:
+            skills.append(skill)
+            known.add(skill.name)
+    skills_block = ", ".join(skill.name for skill in skills) or "(none)"
+
+    read_roots = (store.active_dir, workspace / ".pirl" / "skills")
+    sandbox_name = "direct (no isolation)"
+    chat_executor = None
+    if BwrapExecutor.available():
+        chat_executor = BwrapExecutor(
+            workspace,
+            network=sandbox_network_enabled(
+                False if getattr(args, "no_network", False) else None
+            ),
+            read_roots=read_roots,
+        )
+        sandbox_name = (
+            f"bwrap (network {'shared' if chat_executor.network else 'unshared'})"
+        )
+    elif not args.no_bash and not args.allow_unsafe_execution:
+        print(
+            "pirl: bubblewrap is unavailable; refusing unsandboxed chat execution "
+            "(use --allow-unsafe-execution or --no-bash)",
+            file=sys.stderr,
+        )
+        return 2
+    registry = ToolRegistry(
+        workspace,
+        builtin_tools(),
+        policy=ExecutionPolicy(allow_bash=not args.no_bash),
+        executor=chat_executor,
+        read_roots=read_roots,
+    )
+    max_steps = None if not args.max_steps or args.max_steps <= 0 else int(args.max_steps)
+    streamed: list[str] = []
+    renderer = MarkdownRenderer(sys.stdout)
+    color = renderer.color
+    thinking = {"open": False}
+
+    def close_thinking() -> None:
+        if thinking["open"]:
+            print(file=sys.stderr, flush=True)
+            thinking["open"] = False
+
+    def emit_text(chunk: str) -> None:
+        if chunk:
+            close_thinking()
+            streamed.append(chunk)
+            renderer.feed(chunk)
+
+    def emit_reasoning(chunk: str) -> None:
+        if not chunk:
+            return
+        if not thinking["open"]:
+            print(thinking_prefix(enabled=color), end="", file=sys.stderr, flush=True)
+            thinking["open"] = True
+        print(thinking_text(chunk, enabled=color), end="", file=sys.stderr, flush=True)
+
+    def emit_step(event: object) -> None:
+        close_thinking()
+        rendered = _render_chat_event(event, color=color)
+        if rendered:
+            print(rendered, file=sys.stderr, flush=True)
+
+    def build(session_path):
+        session = SessionManager.create(
+            session_path,
+            cwd=workspace,
+            model=str(getattr(client, "model", "") or ""),
+            provider=str(getattr(client, "base_url", "") or ""),
+        )
+        agent = Agent(
+            client,
+            skills=skills,
+            tools=registry,
+            skill_store=store,
+            memory=read_memory(workspace),
+            session=session,
+            max_steps=max_steps,
+            verify_command=args.verify,
+            stream=True,
+            on_text=emit_text,
+            on_reasoning=emit_reasoning,
+            on_step=emit_step,
+        )
+        return session, agent
+
+    if args.session:
+        session_path = Path(args.session).expanduser().resolve()
+        if not session_path.is_file():
+            print(f"pirl: session not found: {session_path}", file=sys.stderr)
+            return 2
+        session = SessionManager.open(session_path, cwd=workspace)
+        agent = Agent(
+            client,
+            skills=skills,
+            tools=registry,
+            skill_store=store,
+            memory=read_memory(workspace),
+            session=session,
+            max_steps=max_steps,
+            verify_command=args.verify,
+            stream=True,
+            on_text=emit_text,
+            on_reasoning=emit_reasoning,
+            on_step=emit_step,
+        )
+    else:
+        session_path = default_session_path(workspace)
+        session, agent = build(session_path)
+
+    def dim(text: str) -> str:
+        from .render import paint
+
+        return paint(text, "gray", enabled=color)
+
+    print(
+        f"{paint('pirl', 'bold', 'cyan', enabled=color)} chat | {dim('model=' + str(getattr(client, 'model', '?')))}"
+        f" | {dim('cwd=' + str(workspace))}\n"
+        f"{dim('tools: ' + ', '.join(spec.name for spec in registry.specs()))}\n"
+        f"{dim('sandbox: ' + sandbox_name)}\n"
+        f"{dim('skills: ' + skills_block)}\n"
+        f"{dim('session: ' + str(session_path))}\n"
+        f"{dim('commands: /help /skills /cwd /new /exit')}",
+        file=sys.stderr,
+    )
+
+    while True:
+        try:
+            line = input("\n" + paint("pirl> ", "cyan", "bold", enabled=color))
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print()
+            continue
+
+        kind, payload = _chat_command(line)
+        if kind == "exit":
+            return 0
+        if kind == "new":
+            session_path = default_session_path(workspace)
+            session, agent = build(session_path)
+            print(f"new session: {session_path}", file=sys.stderr)
+            continue
+        if kind == "help":
+            print(
+                "输入任务直接回车开始；/skills 列出技能；/cwd 显示工作区；"
+                "/new 新会话；/exit 退出。Ctrl-C 取消当前轮。",
+                file=sys.stderr,
+            )
+            continue
+        if kind == "skills":
+            print(skills_block, file=sys.stderr)
+            continue
+        if kind == "cwd":
+            print(str(workspace), file=sys.stderr)
+            continue
+        if kind == "unknown":
+            print("未知命令，/help 查看可用命令", file=sys.stderr)
+            continue
+        if not payload:
+            continue
+
+        streamed.clear()
+        started = time.monotonic()
+        try:
+            result = agent.run(payload)
+        except KeyboardInterrupt:
+            print("\n[interrupted]", file=sys.stderr)
+            continue
+        except LLMError as error:
+            print(f"\npirl: {error}", file=sys.stderr)
+            continue
+        except Exception as error:  # noqa: BLE001 - a REPL must not die on one turn
+            print(f"\npirl: {error}", file=sys.stderr)
+            continue
+        renderer.flush()
+        close_thinking()
+        if result.answer.strip() and result.answer.strip() not in "".join(streamed):
+            renderer.feed(result.answer + "\n")
+            renderer.flush()
+        elapsed = time.monotonic() - started
+        print(
+            status_line(
+                f"[{result.outcome}] {result.steps} steps · "
+                f"{result.usage.total_tokens} tokens · {elapsed:.1f}s · {session_path.name}",
+                enabled=color,
+            ),
+            file=sys.stderr,
+        )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     from pathlib import Path
 
-    from .agent import Agent, FinishCalled, StepStart, ToolCalled
-    from .env import load_dotenv
+    from .agent import Agent, FinishCalled, StepStart, ToolCalled, ToolFinished
     from .generate import generator_from_client
     from .harness import TaskHarness, TaskSpec
     from .lifecycle import SkillStore
     from .llm import ChatClient, LLMConfigError, LLMError, client_from_env
+    from .render import MarkdownRenderer, result_line
     from .plugins.self_generation import SelfGenLoop
     from .plugins.skill_learning import FailureCandidateStore, SkillLearningPlugin
     from .plugins.memory import read_memory
@@ -363,6 +682,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from .session import SessionManager, default_session_path
     from .tools import ExecutionPolicy, ToolRegistry, builtin_tools
     from .rust_exec import RustExecutor
+    from .sandbox import BwrapExecutor, sandbox_network_enabled
 
     def render_step(event) -> str:
         match event:
@@ -374,6 +694,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
             case ToolCalled(name, arguments):
                 return f"  → {name} {arguments}"
+            case ToolFinished(name, ok, preview):
+                return result_line(ok, preview)
             case FinishCalled(arguments):
                 return f"  → finish({arguments})"
             case _:
@@ -387,12 +709,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    load_dotenv()
+    env_candidates = _load_environment(workspace)
     try:
         client = client_from_env()
     except LLMConfigError as error:
         print(f"pirl: {error}", file=sys.stderr)
         print("set PIRL_BASE_URL / PIRL_API_KEY / PIRL_MODEL (see README)", file=sys.stderr)
+        print(
+            "looked for .env in: "
+            + ", ".join(str(path) for path in env_candidates),
+            file=sys.stderr,
+        )
         return 2
 
     store = SkillStore()
@@ -408,25 +735,64 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # ``--allow-bash`` opt-in is kept as an accepted no-op.
     execution_policy = ExecutionPolicy(allow_bash=not args.no_bash)
     executors = builtin_executor_registry()
+    if BwrapExecutor.available():
+        sandbox_network = sandbox_network_enabled(
+            False if getattr(args, "no_network", False) else None
+        )
+        executors.register(
+            "bwrap",
+            lambda root: BwrapExecutor(
+                root,
+                network=sandbox_network,
+                read_roots=(store.active_dir, root / ".pirl" / "skills"),
+            ),
+        )
     rust_binary = os.environ.get("PIRL_EXECUTOR", "").strip()
     if rust_binary:
         executors.register(
             "rust", lambda root: RustExecutor(rust_binary, root)
         )
-    if args.executor not in executors.names():
+    executor_name = args.executor
+    if executor_name in ("auto", "sandbox"):
+        if "bwrap" in executors.names():
+            executor_name = "bwrap"
+        elif executor_name == "sandbox":
+            print(
+                "pirl: sandbox requested but bubblewrap is unavailable "
+                "(install bubblewrap or use --executor direct)",
+                file=sys.stderr,
+            )
+            return 2
+        elif getattr(args, "allow_unsafe_execution", False):
+            print(
+                "pirl: sandbox unavailable; explicitly allowing unsandboxed execution",
+                file=sys.stderr,
+            )
+            executor_name = "direct"
+        else:
+            print(
+                "pirl: sandbox unavailable (bwrap not installed); refusing unsandboxed execution "
+                "(use --executor direct or --allow-unsafe-execution)",
+                file=sys.stderr,
+            )
+            return 2
+    if executor_name not in executors.names():
         try:
-            executors.load_entry_point(args.executor)
+            executors.load_entry_point(executor_name)
         except (TypeError, ValueError) as error:
             print(f"pirl: cannot load executor plugin: {error}", file=sys.stderr)
             return 2
     try:
-        executor = executors.create(args.executor, workspace)
+        executor = executors.create(executor_name, workspace)
     except ValueError as error:
         print(f"pirl: {error}", file=sys.stderr)
         return 2
+    approval_mode = args.approval or (
+        "auto" if executor_name == "bwrap" else "on-request"
+    )
     executor = ApprovalExecutor(
         executor,
-        args.approval,
+        approval_mode,
         lambda request: ui.confirm(
             "Allow process execution?\n"
             f"  backend: {executor.info.name}\n"
@@ -509,10 +875,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         output_cost = _float_env("PIRL_COST_OUTPUT_PER_1K")
     stream_enabled = not args.no_stream
 
+    renderer = MarkdownRenderer(sys.stdout)
+
     def emit_text(chunk: str) -> None:
         if chunk:
             streamed_text.append(chunk)
-            print(chunk, end="", flush=True)
+            renderer.feed(chunk)
 
     def emit_reasoning(chunk: str) -> None:
         if chunk:
@@ -567,9 +935,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(block, file=sys.stderr)
     answer = result.answer or f"[{result.outcome}] {result.message}"
     if stream_enabled and result.answer and result.answer.strip() in "".join(streamed_text):
+        renderer.flush()
         print(flush=True)  # answer already streamed incrementally
     else:
-        print(answer, flush=True)
+        renderer.feed(answer + "\n")
+        renderer.flush()
     usage = result.usage
     print(
         f"[usage] ↑{usage.prompt_tokens} ↓{usage.completion_tokens} Σ{usage.total_tokens}",
@@ -655,9 +1025,15 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _argv_with_default(argv: Optional[list]) -> list:
+    """No subcommand means interactive chat: ``pirl`` == ``pirl chat``."""
+    values = list(sys.argv[1:] if argv is None else argv)
+    return values or ["chat"]
+
+
 def main(argv: Optional[list] = None) -> int:
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_argv_with_default(argv))
     handlers = {
         "scan": _cmd_scan,
         "prompt": _cmd_prompt,
@@ -673,6 +1049,7 @@ def main(argv: Optional[list] = None) -> int:
         "show": _cmd_show,
         "search": _cmd_search,
         "verify": _cmd_verify,
+        "chat": _cmd_chat,
         "run": _cmd_run,
     }
     handler = handlers.get(args.command)

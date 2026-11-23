@@ -26,6 +26,9 @@ def load_dotenv(path: str | Path | None = None) -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        # ``export KEY=VALUE`` is a common copy-paste from shell profiles.
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
         if "=" not in line:
             continue
         key, _, value = line.partition("=")

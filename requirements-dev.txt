@@ -1,0 +1,2 @@
+# Development tooling (tests only; pirl itself needs just PyYAML).
+pytest>=8

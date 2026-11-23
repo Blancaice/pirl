@@ -10,11 +10,9 @@ retirement actually work.
 
 from __future__ import annotations
 
-import json
 import hashlib
 import os
 import shlex
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +28,6 @@ from .plugins.compaction import (
 )
 from .context import ContextManager, ContextView
 from .session import SessionManager, strip_runtime_keys
-from .execution import ExecRequest
 from .lifecycle import SkillStore
 from .llm import ChatClient, ToolSpec, Usage
 from .plugins.self_generation import LoopResult, SelfGenLoop
@@ -38,13 +35,20 @@ from .prompt import PromptSection, format_skills_for_prompt, render_sections
 from .protocols import CheckpointWriter, EventSink, ModelProvider, PromptBuilder, ToolProvider, Verifier
 from .proposal import ToolCall
 from .plugins.skills import Skill
+from .agent_policy import (
+    budget_failure,
+    may_mutate,
+    parse_tool_args,
+    result_preview,
+    steering_message,
+)
 from .tools import (
     ToolRegistry,
     ToolResult,
-    _bash_looks_read_only,
     _command_paths,
 )
 from .plugins.hooks import SelfGenerationHook, SkillUsageHook
+from .verification import run_verification
 
 BASE_SYSTEM = (
     "You are a coding agent working in a local workspace. "
@@ -117,8 +121,17 @@ class FinishCalled:
     arguments: str
 
 
+@dataclass(frozen=True)
+class ToolFinished:
+    """A workspace tool returned; interactive frontends render the preview."""
+
+    name: str
+    ok: bool
+    preview: str
+
+
 # Structured progress event: consumers switch on the concrete type.
-StepEvent = StepStart | ToolCalled | FinishCalled
+StepEvent = StepStart | ToolCalled | FinishCalled | ToolFinished
 
 
 @dataclass
@@ -133,34 +146,13 @@ class RunResult:
     loop_result: Optional[LoopResult] = None
     message: str = ""
     verification_failed: bool = False
+    steps: int = 0
+    verified: Optional[bool] = None  # None when no verify command was configured
 
 
-_MUTATION_TOOLS = frozenset({"write_file", "apply_patch", "edit_file"})
-
-
-def _may_mutate(tc: Any, args: Any) -> bool:
-    """Whether a turn needs a progress check because it could change files.
-
-    ``bash`` counts: ``echo x > calc.py`` edits the workspace without going
-    through a write tool, and pretending otherwise makes the loop blind to it.
-    """
-    if tc.name in _MUTATION_TOOLS:
-        return True
-    if tc.name == "bash":
-        command = str(args.get("command", "")) if isinstance(args, dict) else ""
-        return not _bash_looks_read_only(command)
-    return False
-
-
-def _parse_args(raw: str):
-    """Parse tool-call arguments; return an error string on failure."""
-    if not raw.strip():
-        return {}
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as error:
-        return f"invalid tool arguments: {error}"
-    return value if isinstance(value, dict) else "tool arguments must be a JSON object"
+_may_mutate = may_mutate
+_parse_args = parse_tool_args
+_result_preview = result_preview
 
 
 class Agent:
@@ -279,6 +271,7 @@ class Agent:
         # Digest from the end of the last mutating turn, so each turn walks the
         # workspace at most once instead of twice.
         self._fingerprint_cache: Optional[str] = None
+        self._current_step = 0
         self._applied: Set[str] = set()
         self._reasoning_log: List[str] = []
         self._usage = Usage()
@@ -289,58 +282,12 @@ class Agent:
         if self.on_step is not None:
             self.on_step(event)
 
-    def _executor_name(self) -> str:
-        executor = getattr(self.tools, "executor", None)
-        while executor is not None and hasattr(executor, "inner"):
-            executor = executor.inner
-        return str(getattr(getattr(executor, "info", None), "name", ""))
-
     def _verify(self, command: str) -> tuple[bool, str]:
-        """Run verification through the injected/sandboxed verifier."""
-        if self.verifier is not None:
-            return self.verifier(command)
-        if self.tools is not None and self.tools.executor is not None:
-            if self._executor_name() == "none":
-                return False, "process execution disabled; verification cannot run"
-            if any(token in command for token in (";", "&&", "||", "|", ">", "<", "`", "$(")):
-                return False, "verification command contains shell syntax; use argv-compatible command"
-            try:
-                result = self.tools.executor.execute(
-                    ExecRequest(
-                        tuple(shlex.split(command)),
-                        Path(self.tools.workspace),
-                        "deterministic finish verification",
-                        120,
-                        approved_by_host=True,
-                    )
-                )
-            except Exception as exc:
-                return False, f"executor failed: {exc}"
-            if result.ok:
-                return True, ""
-            return False, str(
-                result.stderr or result.stdout or result.error or f"exit {result.exit_code}"
-            )[:2000]
         workspace = self.tools.workspace if self.tools is not None else "."
-        try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=workspace,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-        except subprocess.TimeoutExpired:
-            return False, "timed out after 120s"
-        except OSError as exc:
-            return False, str(exc)
-        if proc.returncode == 0:
-            return True, ""
-        out = proc.stdout
-        if proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return False, (out[:2000] or f"exit {proc.returncode}")
+        executor = self.tools.executor if self.tools is not None else None
+        return run_verification(
+            command, workspace=workspace, executor=executor, verifier=self.verifier
+        )
 
     def _system_sections(self) -> List[PromptSection]:
         """Build the stable, ordered system-prompt prefix.
@@ -588,37 +535,16 @@ class Agent:
         return f"{name}:{tokens[0]}:" + ":".join(detail)
 
     def _steer_message(self, reason: str) -> str:
-        hint = {
-            "repeated tool call detected": (
-                "You have repeated the same tool call. Repeating it cannot change "
-                "the result."
-            ),
-            "no file or test progress": (
-                "Your last attempts left the workspace unchanged."
-            ),
-            "no new evidence": (
-                "Your last turns only re-observed state you had already seen; "
-                "more turns like these will not produce new information."
-            ),
-        }.get(reason, reason)
-        return (
-            f"{hint} Stop investigating. Call finish with what you already know "
-            "(including \"no error found\" when that is the honest answer), or "
-            "state exactly which missing check would change your conclusion."
-        )
+        return steering_message(reason)
 
     def _budget_failure(self, started: float, tool_calls: int) -> str | None:
-        if self.max_runtime_seconds is not None and time.monotonic() - started >= self.max_runtime_seconds:
-            return f"max runtime exceeded ({self.max_runtime_seconds:g}s)"
-        if self.max_total_tokens is not None and self._usage.total_tokens >= self.max_total_tokens:
-            return f"max total tokens exceeded ({self.max_total_tokens})"
-        if self.max_tool_calls is not None and tool_calls >= self.max_tool_calls:
-            return f"max tool calls exceeded ({self.max_tool_calls})"
-        if self.max_cost_usd is not None and self.input_cost_per_1k is not None and self.output_cost_per_1k is not None:
-            cost = (self._usage.prompt_tokens / 1000) * self.input_cost_per_1k + (self._usage.completion_tokens / 1000) * self.output_cost_per_1k
-            if cost >= self.max_cost_usd:
-                return f"max cost exceeded (${self.max_cost_usd:.4f})"
-        return None
+        return budget_failure(
+            started=started, tool_calls=tool_calls, usage=self._usage,
+            max_runtime_seconds=self.max_runtime_seconds,
+            max_total_tokens=self.max_total_tokens, max_tool_calls=self.max_tool_calls,
+            max_cost_usd=self.max_cost_usd, input_cost_per_1k=self.input_cost_per_1k,
+            output_cost_per_1k=self.output_cost_per_1k,
+        )
 
     def run(self, user_message: str, *, resume_state: Dict[str, Any] | None = None, run_id: str = "") -> RunResult:
         self._current_run_id = run_id
@@ -628,6 +554,7 @@ class Agent:
         self._evidence.clear()
         self._steered = False
         self._fingerprint_cache = None
+        self._current_step = 0
         # Agent instances are reusable; accounting belongs to one run, not to
         # the lifetime of the instance.
         self._usage = Usage()
@@ -665,6 +592,7 @@ class Agent:
         verification_failed = False
         while self.max_steps is None or step < self.max_steps:
             step += 1
+            self._current_step = step
             budget_error = self._budget_failure(started, tool_calls)
             if budget_error is not None:
                 return self._close(trace, "failure", "", budget_error)
@@ -856,6 +784,7 @@ class Agent:
                         new_evidence = True
                 trace.append(ToolCall(tc.name, tc.arguments))
                 self._emit(ToolCalled(tc.name, tc.arguments))
+                self._emit(ToolFinished(tc.name, result.ok, _result_preview(result)))
 
                 skill_name = (
                     self._skills_touched(tc.name, args if isinstance(args, dict) else {})
@@ -933,7 +862,8 @@ class Agent:
         if session is not None and str(answer).strip():
             # The final answer is part of the journal, so a resumed run replays it.
             session.append_message({"role": "assistant", "content": answer})
+        verified = None if not self.verify_command else not verification_failed
         return RunResult(
             answer, outcome, trace, list(self._reasoning_log), self._usage, loop_result,
-            message, verification_failed
+            message, verification_failed, self._current_step, verified
         )

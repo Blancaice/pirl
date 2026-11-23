@@ -1,0 +1,3 @@
+# Evaluation tooling (heavy: datasets + the official SWE-bench harness).
+datasets>=2
+swebench>=2

@@ -2,6 +2,61 @@
 
 本文记录本轮项目审查和后续实现中完成的架构与工程变更。
 
+## uv 依赖分组
+
+- `pyproject.toml` 增加 `[dependency-groups]`：`dev`（pytest）与 `eval`（datasets、swebench）分开，避免为了跑测试就装一整套评测依赖。
+- 新增 `requirements-dev.txt` / `requirements-eval.txt`，pip 用户等价可用。
+- `uv sync --group dev` 在无 build-system 的仓库上验证通过（uv 0.13.9，虚拟项目不会尝试构建 pirl 本体）。
+
+## 默认沙箱(bubblewrap)
+
+- 新增 `pirl/sandbox.py`：`BwrapExecutor` 用 mount/PID namespace 跑命令，`/` 只读、workspace 可写、私有且持久的 `/tmp`（`.pirl/sandbox-tmp`），`--die-with-parent` 随超时清理。
+- `--executor` 默认从 `direct` 改为 `auto`：bwrap 可用就用，否则退回 direct 并打印警告；新增 `--executor sandbox` 强制、`--no-network` / `PIRL_SANDBOX_NETWORK=0` 断网。
+- 技能只读根通过 `ExecRequest.read_roots` 传入并 ro-bind，`bash cat <skill>` 仍可用；`--approval` 默认在沙箱内为 `auto`（沙箱不是逐条确认的场景）。
+- `chat` 同样构建沙箱执行器，banner 新增 `sandbox:` 行。
+- 测试覆盖：argv 形状、workspace 内可写/宿主 home 不可写、只读根、私有 `/tmp` 持久、沙箱内 `apply_patch`、registry 端到端。
+
+## SWE-bench 驱动
+
+- 新增 `eval/swebench.py`：按 `instance_id` clone + checkout `base_commit`，跑 pirl，再把 `git diff` 写成 `predictions.jsonl`（`instance_id/model_name_or_path/model_patch`）。
+- 支持 `--limit`、`--instance-id`、`--jsonl`（离线数据集）、`--workdir`、`--max-steps`、`--timeout`；每条预测即时 flush，中断不丢已完成的题。
+- 评测口径保持官方：`test_patch` 与 `FAIL_TO_PASS/PASS_TO_PASS` 由 `swebench.harness.run_evaluation` 处理。
+
+## 终端渲染
+
+- 新增 `pirl/render.py`：无依赖的轻量 markdown（标题 `▌`、列表 `•`、行内代码、代码块 `╭─/│/╰─`、引用、分隔线）。
+- 角色区分：思考灰斜体 + `⋯` 前缀，工具动作青 `⏺`，工具结果 `⎿ ✓/✗`（错误红色），状态行 dim。
+- `chat` 的 banner/prompt 也着色；`run` 的流式答复走同一渲染器，`ToolFinished` 事件在 `run` 里也渲染成结果行。
+- 仅在 TTY 下着色：`NO_COLOR=1` 关闭，`FORCE_COLOR=1` 强制；管道/重定向保持纯文本（日志字节稳定）。
+- 工具结果预览会剥离子进程自带的 ANSI 转义，避免嵌套颜色。
+
+## `.env` 查找顺序
+
+- `load_dotenv` 现在接受显式路径;`run` / `chat` 依次加载 **cwd → `--cwd` 工作区 → pirl 仓库根** 的 `.env`(已存在的变量不被覆盖)。
+- 配置缺失的错误提示会列出查找过的 `.env` 路径。
+- `.env` 支持 `export KEY=VALUE` 写法。
+
+## 一行启动
+
+- 新增 `scripts/pirl` 启动器：无参数进 `chat`，其余参数透传；用 `PYTHONPATH` 指向仓库，所以不依赖安装。
+- `python -m pirl` 无子命令时默认走 `chat`（`_argv_with_default`）。
+- `PIRL_HOME` 指定仓库位置，默认 `~/pirl`。
+
+## 交互模式
+
+- 新增 `pirl chat`：REPL 循环复用同一个 Agent 与 session，流式输出答复/思考，工具调用和结果各占一行（`→ tool args` / `✓ preview`）。
+- 新增 `ToolFinished` 进度事件（name/ok/preview），`on_step` 消费者可以渲染工具结果。
+- 命令集：`/help` `/skills` `/cwd` `/new` `/exit`；Ctrl-C 只取消当前轮；`--session` 续跑、`--max-steps`/`--no-bash` 与 `run` 同义。
+- chat 不接自生成闭环：对话中不往 candidate 池写技能。
+
+## 评测驱动
+
+- 新增 `eval/` 包:`tasks.jsonl` 任务清单(支持 `fixture`/`repo` + `commit`、`setup`、`verify`、`timeout`、`expect_no_change`、`tags`)、`run_eval.py` 驱动、3 个内置 fixture(无 bug 陷阱 + add/multiply 注入 bug)。
+- 驱动以子进程跑 `python -m pirl run`,**不 import Agent**;每 trial 独立 `HOME` 与 `PIRL_SKILLS_ROOT`,工作区从 fixture 拷贝或 `git clone`。
+- 判定规则:agent 退出码 0 **且** 独立 verify 通过才算 resolved(无 bug fixture 在 agent 启动前就能过 verify,只看 verify 会把中断也算成功)。
+- 指标:`resolve_rate`、`false_fix_rate`(无 bug 任务被改动)、steps/tokens/cost、p50/p95 墙钟时间;结果写 `results.jsonl` + `summary.json`。
+- 为了评测接线:`PIRL_SKILLS_ROOT` 环境变量、`RunResult.steps/verified`、`RunRecord.finished_at/steps/verify_command/verified`。
+
 ## 并发、预算与费用(C 部分)
 
 - 并发批次新增只读判定:批次里只要有会写的 `bash` 命令就整批串行,消除同一轮两个 shell 写同一文件的竞态。

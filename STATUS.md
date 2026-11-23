@@ -39,7 +39,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 | `a75899c` | compaction(阈值触发蒸馏旧 tool results) |
 | `2fcb1a9` | 运行时 harness 抽取 + Agent 内核协议化(Protocols)+ rust-exec 沙箱 + 安全默认(bash 默认关/ExecutionPolicy/脱敏/adopt_skill 归因/checkpoint/并行工具) |
 
-## 本轮修复(未提交,295 个用例)
+## 本轮修复(未提交,325 个用例)
 
 - **执行层收敛到单一 bash**:`exec` 从工具表下线(仍保留内部 dispatch),`bash` 可并发、可传 `timeout_seconds`;`--allow-bash` 变成兼容用的 no-op,新增 `--no-bash`。选中 `rust`/`none` 后端时 `bash` 走执行器 argv 通道。
 - **路径边界按 resolved path 判定**:删掉 `/etc|/home|...` 前缀正则,改为命令里绝对路径 `resolve()` 后与工作区比较,工作区自己的路径不再被误杀;补 `~`、`$HOME`、`..` 三类逃逸模式。
@@ -47,6 +47,14 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 - **`--no-bash` 不再下发死工具**:policy 关掉执行时 `bash` 从 `specs()` 消失,模型不会对着一调用就报错的工具反复试探。
 - **第三方执行器不再被静默绕过**:只有 `direct` 后端由宿主直接跑 shell;`rust`/`none`/插件后端(docker、ssh…)一律收到 `bash -c <command>` 的 argv。
 - **证据键细化**:同程序不同子命令(`pytest` / `unittest` / `compileall`)算新证据,避免把正常的多轮验证误判成空转。
+- **uv 一键环境**:`pyproject.toml` 增加 `[dependency-groups]`(`dev`=pytest,`eval`=datasets+swebench),`uv sync --group dev` / `uv run python -m pytest -q` 可直接工作;另补 `requirements-dev.txt` / `requirements-eval.txt` 给 pip 用户。
+- **沙箱默认化**:新增 `pirl/sandbox.py`(bubblewrap:`/` 只读、workspace 可写、私有持久 `/tmp`、mount/PID namespace、可选 `--unshare-net`);`--executor` 默认 `auto`(bwrap 可用则用,否则 direct + 警告),`--executor sandbox` 强制;`--no-network` / `PIRL_SANDBOX_NETWORK=0` 断网;技能只读根 ro-bind;chat 也走沙箱并在 banner 显示。
+- **SWE-bench 产 patch**:新增 `eval/swebench.py`(clone → checkout base_commit → pirl run → `git diff` → predictions.jsonl;支持 `--limit/--instance-id/--jsonl`,逐行落盘防中断丢失),打分仍交给官方 harness。
+- **终端渲染**:新增 `pirl/render.py`(轻量 markdown:标题/列表/行内代码/代码块/引用;思考灰斜体 `⋯`、动作青 `⏺`、结果 `⎿ ✓/✗`、状态行 dim);TTY 下生效,`NO_COLOR` 或非 TTY 退化为纯文本;`run` 与 `chat` 共用。
+- **`.env` 查找**:`pirl` 经常在目标仓库里启动,原先只读当前目录的 `.env`,导致 `~/pirl/.env` 失效;现在依次尝试 cwd → `--cwd` 工作区 → pirl 仓库根,配置失败时打印查找过的路径;`.env` 支持 `export KEY=VALUE`。
+- **一行启动**:`scripts/pirl` 启动器(装到 `~/.local/bin` 后任何目录 `pirl` 直接进 REPL),`python -m pirl` 无参数等价于 `pirl chat`;`PIRL_HOME` 可覆盖仓库位置。
+- **交互模式**:新增 `pirl chat` REPL(流式答复/思考、工具调用与结果单行渲染、`/help /skills /cwd /new /exit`、Ctrl-C 取消当前轮、`--session` 续跑);`ToolFinished` 事件让前端能显示每个工具的结果预览。
+- **评测驱动**:新增 `eval/`(任务清单 `tasks.jsonl`、3 个 fixture、`run_eval.py`)。每 trial 独立工作区 + 独立 `HOME`/`PIRL_SKILLS_ROOT`,打分要求"进程成功 + verify 通过",并单独统计无 bug 任务的 `false_fix`;`RunRecord` 增加 `finished_at/steps/verify_command/verified`,`RunResult` 增加 `steps/verified`。
 - **C 部分(工程性)**:并发批次只放行只读命令(含 shell 写检测),`bash` 写串行;`skill-registry.json` 读-改-写加 `fcntl` 建议锁;只读停滞阈值独立为 `2 × no_progress_limit`(默认 6);`--context-budget`/`PIRL_CONTEXT_BUDGET` 可调压缩触发点,默认 24000;`PIRL_COST_*` 或 CLI 参数给出单价后打印 `[cost]`。
 - **B 部分(语义一致)**:路径判定统一到 `PathPolicy`(解析后分类为 workspace / 只读根 / bookkeeping / 外部);技能目录成为只读根,`read_file` 与 `bash cat` 都能真正打开 skill 正文,效用统计改按"碰到的路径"而不是工具名;`bash` 纳入 mutation 集合并缓存指纹(每轮最多走一次);`--verify` 与 `--no-bash`/`--executor none` 在启动时直接报错;历史三工具改为内部工具,人用 `pirl runs|show|search`;journal 落盘走统一 `redaction`。
 - **A 部分(诚实性)**:删掉 `[execution] backend=... approval=...` 横幅——它宣称的审批对宿主 bash 并不生效;`--approval` 的帮助文本、README 与 `ExecutionPolicy` docstring 统一写成"只管后端托管执行"和"词法护栏,不是沙箱"。
@@ -81,6 +89,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 ```
 scan / prompt / expand          # Part A:发现 / 渐进披露 / 展开
 init / ls / activate / reject / review / retire / verify   # Part B:生命周期
+chat [--cwd] [--max-steps] [--session PATH]              # 交互式 REPL
 run [--cwd] [--max-steps] [--verify CMD] [--no-bash]      # 端到端(bash 默认开,exec 仅内部)
 restore <run_id> [--cwd]        # git 回退
 ```
