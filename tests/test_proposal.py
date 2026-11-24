@@ -7,6 +7,7 @@ from pirl.proposal import (
     repeated_tool_pattern,
     should_propose,
     verify,
+    verify_cases,
 )
 
 
@@ -165,3 +166,23 @@ def test_verify_multiple_cases_all_must_pass(tmp_path):
     result = verify(proposal, work_dir=tmp_path / "w")
     assert result.passed is False
     assert [r.passed for r in result.results] == [True, False]
+
+
+def test_strict_verify_rejects_small_self_authored_suite(tmp_path):
+    result = verify(make_proposal(), work_dir=tmp_path / "w", strict=True)
+    assert not result.passed
+    assert "at least 3" in result.reason
+
+
+def test_proposal_rejects_path_escape_and_external_cases_are_separate(tmp_path):
+    proposal = make_proposal()
+    proposal.scripts["../escape"] = "bad"
+    assert any("escapes" in error for error in proposal.validate())
+
+    clean = make_proposal(tests=[CaseSpec("x\n", "X\n")])
+    draft = tmp_path / "w"
+    assert verify(clean, work_dir=draft).passed
+    independent = verify_cases(
+        clean, [CaseSpec("mixed\n", "MIXED\n")], work_dir=draft
+    )
+    assert independent.passed

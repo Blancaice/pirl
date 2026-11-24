@@ -84,6 +84,45 @@ def _build_parser() -> argparse.ArgumentParser:
 
     verify_cmd = sub.add_parser("verify", help="run a proposal directory's held-out tests")
     verify_cmd.add_argument("directory")
+    verify_cmd.add_argument(
+        "--independent",
+        action="store_true",
+        help="also run the evaluator-owned case bank and the regression baseline",
+    )
+    verify_cmd.add_argument("--root", default=None, help="skills store root")
+
+    audit_cmd = sub.add_parser("audit", help="statically scan a skill directory for danger")
+    audit_cmd.add_argument("directory")
+
+    versions_cmd = sub.add_parser("versions", help="list pinned snapshots of a skill")
+    versions_cmd.add_argument("name")
+    versions_cmd.add_argument("root", nargs="?", default=None)
+
+    rollback_cmd = sub.add_parser(
+        "rollback", help="restore a previously verified skill version"
+    )
+    rollback_cmd.add_argument("name")
+    rollback_cmd.add_argument("root", nargs="?", default=None)
+    rollback_cmd.add_argument("--to-version", type=int, default=None)
+    rollback_cmd.add_argument("--reviewer", default="")
+    rollback_cmd.add_argument("--reason", default="")
+
+    cases_cmd = sub.add_parser(
+        "cases", help="manage evaluator-owned acceptance cases (the promotion exam)"
+    )
+    cases_sub = cases_cmd.add_subparsers(dest="cases_command", required=True)
+    cases_ls = cases_sub.add_parser("ls", help="show a skill's independent case bank")
+    cases_ls.add_argument("name")
+    cases_ls.add_argument("root", nargs="?", default=None)
+    cases_add = cases_sub.add_parser("add", help="write independent cases from a file")
+    cases_add.add_argument("name")
+    cases_add.add_argument("--from", dest="source", required=True,
+                           help="*.jsonl (input/expected) or a dir of case_N.{in,out}")
+    cases_add.add_argument("--author", required=True, help="who authored these cases")
+    cases_add.add_argument("--origin", default="human",
+                           choices=["human", "ci", "reviewed", "fixture"])
+    cases_add.add_argument("--notes", default="")
+    cases_add.add_argument("root", nargs="?", default=None)
 
     runs_cmd = sub.add_parser("runs", help="list recorded runs in a workspace")
     runs_cmd.add_argument("--cwd", default=".")
@@ -281,8 +320,15 @@ def _cmd_ls(args: argparse.Namespace) -> int:
 
 
 def _cmd_activate(args: argparse.Namespace) -> int:
+    from .lifecycle import SkillIntegrityError
+    from .skill_audit import UnsafeSkillError
+
     store = _store(args)
-    record = store.activate(args.name, reviewer=args.reviewer, reason=args.reason)
+    try:
+        record = store.activate(args.name, reviewer=args.reviewer, reason=args.reason)
+    except (FileNotFoundError, SkillIntegrityError, UnsafeSkillError) as error:
+        print(f"pirl: {error}", file=sys.stderr)
+        return 1
     print(f"activated {record.name} -> active (reviewer={record.reviewer or '-'})")
     return 0
 
@@ -296,6 +342,35 @@ def _cmd_retire(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     proposal = Proposal.from_dir(args.directory)
+
+    if getattr(args, "independent", False):
+        from .skill_eval import SkillEvaluator
+
+        report = SkillEvaluator(SkillStore(getattr(args, "root", None))).evaluate(
+            proposal, args.directory
+        )
+        for finding in report.audit_findings():
+            print(f"  audit: {finding}", file=sys.stderr)
+        for case in report.cases:
+            mark = "PASS" if case.passed else "FAIL"
+            print(f"[{mark}] independent case {case.case_index}")
+            if not case.passed:
+                print(f"  expected: {case.expected!r}")
+                print(f"  actual:   {case.actual!r}")
+        for case in report.regressions:
+            if not case.passed:
+                print(f"[REGRESSION] baseline case {case.case_index}")
+                print(f"  expected: {case.expected!r}")
+                print(f"  actual:   {case.actual!r}")
+        print(
+            f"\n{'PASSED' if report.passed else 'FAILED'}: "
+            f"{report.reason or f'all {report.bank_size} independent cases passed'}"
+            f" (bank={report.bank_size}, min={report.min_cases}, "
+            f"baseline=v{report.baseline_version or '-'})",
+            file=sys.stderr,
+        )
+        return 0 if report.passed else 1
+
     result = verify(proposal)
     for case in result.results:
         mark = "PASS" if case.passed else "FAIL"
@@ -345,11 +420,119 @@ def _cmd_review(args: argparse.Namespace) -> int:
     for record in candidates:
         action = _candidate_prompt(store, record.name)
         if action == "activate":
-            store.activate(record.name, reason="approved via review")
+            from .lifecycle import SkillIntegrityError
+            from .skill_audit import UnsafeSkillError
+
+            try:
+                store.activate(record.name, reason="approved via review")
+            except (FileNotFoundError, SkillIntegrityError, UnsafeSkillError) as error:
+                print(f"pirl: {error}", file=sys.stderr)
+                continue
             print(f"activated {record.name}", file=sys.stderr)
         elif action == "reject":
             store.reject_candidate(record.name, reason="rejected via review")
             print(f"rejected {record.name}", file=sys.stderr)
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .skill_audit import audit_skill
+
+    report = audit_skill(Path(args.directory).expanduser())
+    for finding in report.findings:
+        print(finding.as_text())
+    if not report.findings:
+        print("no findings")
+    print(f"digest: {report.digest}")
+    print(
+        f"\n{'SAFE' if report.passed else 'UNSAFE'}: "
+        f"{len(report.blocked)} blocking / {len(report.warnings)} warning finding(s)",
+        file=sys.stderr,
+    )
+    return 0 if report.passed else 1
+
+
+def _cmd_versions(args: argparse.Namespace) -> int:
+    store = SkillStore(args.root)
+    record = store.get(args.name)
+    manifests = store.version_manifests(args.name)
+    if not manifests:
+        print(f"no version snapshots for {args.name!r}", file=sys.stderr)
+        return 1
+    for manifest in manifests:
+        marker = "*" if record is not None and record.version == int(manifest.get("version", 0)) else " "
+        print(
+            f"{marker} v{manifest.get('version')}\t"
+            f"{str(manifest.get('digest', ''))[:12]}\t"
+            f"cases={len(manifest.get('cases', []) or [])}\t"
+            f"{manifest.get('source', '')}\t{manifest.get('created_at', '')}"
+        )
+    if record is not None:
+        print(
+            f"\n{record.name}: status={record.status} pinned=v{record.version} "
+            f"digest={record.digest[:12]}… previous=v{record.previous_version}",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    from .lifecycle import SkillIntegrityError
+    from .skill_audit import UnsafeSkillError
+
+    store = SkillStore(args.root)
+    try:
+        record = store.rollback(
+            args.name,
+            args.to_version,
+            reviewer=args.reviewer,
+            reason=args.reason,
+        )
+    except (FileNotFoundError, ValueError, SkillIntegrityError, UnsafeSkillError) as error:
+        print(f"pirl: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"rolled back {record.name} to v{record.version} "
+        f"(from v{record.rolled_back_from}, digest={record.digest[:12]}…)"
+    )
+    return 0
+
+
+def _cmd_cases(args: argparse.Namespace) -> int:
+    from .skill_eval import CaseBankError, IndependentCaseBank, load_cases_from_path
+
+    store = SkillStore(args.root)
+    bank = IndependentCaseBank(store.evaluator_dir)
+
+    if args.cases_command == "ls":
+        try:
+            banked = bank.load(args.name)
+        except CaseBankError as error:
+            print(f"pirl: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"{banked.name}: {len(banked.cases)} case(s), origin={banked.origin}, "
+            f"author={banked.author}, created_at={banked.manifest.get('created_at', '-')}"
+        )
+        for index, case in enumerate(banked.cases, 1):
+            print(f"  case_{index}: {case.input!r} -> {case.expected!r}")
+        return 0
+
+    try:
+        cases = load_cases_from_path(args.source)
+        path = bank.save(
+            args.name,
+            cases,
+            author=args.author,
+            origin=args.origin,
+            notes=args.notes,
+        )
+    except (CaseBankError, OSError, ValueError) as error:
+        print(f"pirl: {error}", file=sys.stderr)
+        return 2
+    print(f"saved {len(cases)} independent case(s) for {args.name!r} -> {path}")
     return 0
 
 
@@ -675,6 +858,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from .llm import ChatClient, LLMConfigError, LLMError, client_from_env
     from .render import MarkdownRenderer, result_line
     from .plugins.self_generation import SelfGenLoop
+    from .skill_eval import SkillEvaluator
     from .plugins.skill_learning import FailureCandidateStore, SkillLearningPlugin
     from .plugins.memory import read_memory
     from .plugins.skills import discover_skills
@@ -815,7 +999,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # so the model can actually open a skill body it was told about.
         read_roots=(store.active_dir, workspace / ".pirl" / "skills"),
     )
-    loop = SelfGenLoop(store, generator=generator_from_client(client))
+    # A model-generated proposal may only run its own examples as a basic
+    # smoke test. Promotion requires an evaluator-owned verifier; without one
+    # it is deliberately rejected instead of becoming a candidate.
+    loop = SelfGenLoop(
+        store,
+        generator=generator_from_client(client),
+        evaluator=SkillEvaluator(store),
+        require_independent_verification=True,
+    )
     learning = SkillLearningPlugin(
         FailureCandidateStore(workspace / ".pirl" / "failure-candidates.json"),
         generator_from_client(client),
@@ -1049,6 +1241,10 @@ def main(argv: Optional[list] = None) -> int:
         "show": _cmd_show,
         "search": _cmd_search,
         "verify": _cmd_verify,
+        "audit": _cmd_audit,
+        "versions": _cmd_versions,
+        "rollback": _cmd_rollback,
+        "cases": _cmd_cases,
         "chat": _cmd_chat,
         "run": _cmd_run,
     }

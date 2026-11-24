@@ -16,9 +16,11 @@ pirl/
 ├── skills.py        # A2/A3/A4: Skill 数据模型 + 发现 + 校验 + load_skills
 ├── prompt.py        # A5: 渐进式披露 <available_skills>
 ├── commands.py      # A5: /skill:name args 展开
-├── lifecycle.py     # B1/B2: 生命周期状态机 + 侧车注册表(skill-registry.json)
-├── proposal.py      # B3/B4/B5: 触发源 + 提案结构 + 验证门(留出样例)
-├── loop.py          # B6: 自生成闭环 + 效用统计 + 定期退役
+├── lifecycle.py     # B1/B2: 生命周期 + 侧车注册表 + 版本快照/pin/回滚
+├── proposal.py      # B3/B4/B5: 触发源 + 提案结构 + 冒烟验证门
+├── skill_audit.py   # 执行前的静态危险内容审计 + 内容 digest
+├── skill_eval.py    # 评测方留出用例库 + 最小样本/重叠/回归门
+├── plugins/self_generation.py # B6: 自生成闭环(审计 → 冒烟 → 独立评测 → candidate)
 ├── llm.py           # 零依赖 OpenAI 兼容 chat client(urllib)
 ├── generate.py      # 真实 generate_skill:模型输出 → Proposal(JSON 契约 + 解析 + 校验)
 ├── tools.py         # 工作区文件工具 + 单一执行工具 bash + ToolRegistry
@@ -36,7 +38,7 @@ pirl/
 ├── env.py           # 最小 .env 加载(不覆盖已 export 的变量,值按字面量)
 ├── ui.py            # ui.confirm / ui.select(TTY 感知,非交互回退)
 └── __main__.py      # CLI(scan / prompt / expand / init / ls / activate / retire / reject / review / verify / run)
-tests/               # pytest 测试(325 个用例)
+tests/               # pytest 测试(374 个用例)
 ```
 
 ## 运行时增强
@@ -98,8 +100,37 @@ draft ──验证通过──▶ candidate ──人工激活──▶ active �
 | B2 注册表 | `SkillRecord` dataclass + 侧车 `skill-registry.json`(status/version/retrievals/adoptions/failures/reviewer…) |
 | B3 触发源 | `should_propose(trace, outcome)`:`failure` 复盘 / 同一工具序列重复 ≥3 / 显式 `/skill-extract` |
 | B4 提案 | 生成 skill = 生成目录:`SKILL.md` + `scripts/` + `tests/case_N.{in,out}`(3~5 留出样例) |
-| B5 验证门 | `verify(proposal)` 在**留出样例**上独立跑 `scripts/run`,不重放成功轨迹;失败丢弃并记原因 |
-| B6 闭环 | `on_run_end` → 提案 → 验证 → candidate(或丢弃);`activate` 人工;`on_retrieve/on_adopt` 计数;`periodic_retire` 退役 |
+| B5 验证门 | 两层:提案自带 `tests/` 只做**冒烟**(生成器自评);晋升必须过**评测方留出用例库** `evaluator/<name>/`(默认 ≥5 条、与生成样例输入不重叠)与**旧版本回归** |
+| B5' 安全审计 | 执行任何 `scripts/run` 之前先扫 `SKILL.md` + `scripts/`:指令劫持、破坏性命令、下载后管道执行、凭据外泄、隐藏 Unicode;`block` 级发现直接拒绝 |
+| B5'' 版本 pin | 每次晋升把字节快照到 `versions/<name>/v<N>/` 并记 SHA-256;激活校验 digest,不匹配拒绝;`rollback` 按版本号恢复 |
+| B6 闭环 | `on_run_end` → 提案 → 审计 → 冒烟 → 独立评测/回归 → candidate(失败进 `failed/`);`activate` 人工;`on_retrieve/on_adopt` 计数;`periodic_retire` 退役 |
+
+### 独立评测:让 skill 不能给自己打分
+
+生成器同时写 skill 和 `tests/` 时,`verify()` 只证明"两者一致",不能证明泛化。晋升判定因此移到评测方:
+
+- **用例库不归模型**:`<skills root>/evaluator/<name>/cases.jsonl` + 带 `origin/author` 的 `manifest.json`;`origin=generator` 的库直接拒绝,循环从不写这个目录。
+- **最小样本与去重**:默认 ≥5 条独立用例(`PIRL_SKILL_MIN_CASES` 可调);与提案自带样例**输入重叠**即拒绝——防止把生成器的例子洗成"独立"用例。
+- **回归比较**:新版本必须继续通过当前 pin 版本当初通过的用例(存在版本快照里),即使评测库后来被改写。
+- **执行前审计**:危险内容在跑任何生成脚本之前拦截;晋升、激活、回滚都会重审。
+- **可回滚**:`versions/` 保留每一版,激活前后都可用 `pirl rollback` 回到上一版。
+
+```bash
+# 1) 评测方(你/CI)写 acceptance cases;生成器看不到这个目录
+cat > /tmp/upper.jsonl <<'EOF'
+{"input": "abc\n", "expected": "ABC\n"}
+{"input": "Mix 123\n", "expected": "MIX 123\n"}
+EOF
+python -m pirl cases add upper --from /tmp/upper.jsonl --author blanca
+
+# 2) 再跑 agent:独立用例 + 旧版本回归都过,才进 candidate
+python -m pirl run "fix tests" --cwd /path/to/repo
+
+# 3) 人工审核 / 版本回滚
+python -m pirl ls
+python -m pirl versions upper
+python -m pirl rollback upper --reason "v2 regressed"
+```
 
 ## 运行
 
@@ -118,7 +149,7 @@ pirl run "修复测试" --cwd .       # 其它子命令照常用
 # 依赖仅 PyYAML；用 uv 一条命令建环境（推荐）
 #   一次性安装 uv: curl -LsSf https://astral.sh/uv/install.sh | sh
 uv sync --group dev            # .venv = PyYAML + pytest
-uv run python -m pytest -q     # 325 passed
+uv run python -m pytest -q     # 374 passed
 
 # 评测依赖（重：datasets + swebench，会拉一堆包）
 uv sync --group dev --group eval
@@ -129,7 +160,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 pip install -r requirements-eval.txt
 
 # 测试
-python -m pytest -q          # 325 passed
+python -m pytest -q          # 374 passed
 
 # ---- Part A ----
 python -m pirl scan <dir>                 # 发现 skill
@@ -141,7 +172,13 @@ python -m pirl init [ROOT]                # 初始化 store(默认 ~/.pirl/skill
 python -m pirl ls [ROOT] --status active  # 查看注册表
 python -m pirl activate <name> --reviewer blanca --reason "..."  # 人工激活
 python -m pirl retire <name> --reason "..."                      # 退役
-python -m pirl verify <dir>               # 跑一个提案目录的留出样例
+python -m pirl verify <dir>               # 跑一个提案目录的冒烟样例
+python -m pirl verify <dir> --independent  # 审计 + 独立用例 + 旧版本回归
+python -m pirl audit <dir>                 # 只做静态安全审计
+python -m pirl cases ls <name>             # 查看评测方用例库
+python -m pirl cases add <name> --from <file> --author <you>
+python -m pirl versions <name>             # 版本快照 + 当前 pin
+python -m pirl rollback <name> [--to-version N] [--reason ...]
 
 # ---- run 历史(模型侧已下线,人用) ----
 python -m pirl runs --cwd <dir>            # 列出 run
@@ -172,11 +209,15 @@ python -m pirl chat --cwd /path/to/your/repo
 用任务自带的 verify 命令打分（驱动不 import Agent，测的是 CLI 真实入口）。
 
 ```bash
-# 内置 3 个任务:一个无 bug 陷阱 + 两个注入 bug
+# 30 个内置小任务（单文件修复 / 多文件 / 新功能 / 重构 / 配置 / 无 bug 陷阱）
 python -m eval.run_eval eval/tasks.jsonl
 
-# 只跑陷阱题,跑 3 次
+# 不调用模型，先验证 fixture 与 verify 期望是否成立
+python -m eval.run_eval eval/tasks.jsonl --validate
+
+# 按 tag 过滤：陷阱、边界、多文件……
 python -m eval.run_eval eval/tasks.jsonl --only trap --trials 3
+python -m eval.run_eval eval/tasks.jsonl --only edge
 
 # 自己的任务集
 python -m eval.run_eval my-tasks.jsonl --workdir /tmp/pirl-eval
@@ -184,9 +225,13 @@ python -m eval.run_eval my-tasks.jsonl --workdir /tmp/pirl-eval
 
 打分口径：
 
-- **resolved** = agent 进程退出码 0 **且** 独立跑一遍 verify 通过（只看 verify 会把"没跑完"也算成解决）；
+- **resolved** = agent 进程退出码 0 **且** 独立跑一遍 verify 通过 **且** 没有改动 `guard` 指定的文件（默认是测试）；只看 verify 会把"改测试/没跑完"也算成解决；
 - **false_fix** = `expect_no_change` 的任务里工作区被改动（反谄媚指标）；
+- **guard_violations** = 改写或新增受保护文件的 trial 数（"改测试让它通过"会被计数并判失败）；
 - 每行还记录 steps / tokens / cost / 墙钟时间，汇总给出 resolve_rate、false_fix_rate、p50/p95。
+
+任务分布：单文件修复 / 边界 / 类型 12 个（`fix-*`）、多文件 4 个（`multi-*`）、新功能 4 个（`feat-*`）、
+重构 3 个（`refactor-*`）、配置 / 依赖 3 个（`config-*`）、无 bug 陷阱 4 个（`trap-*`）。
 
 隔离：每个 trial 独立 `HOME` + `PIRL_SKILLS_ROOT`，自生成写不进真实 `~/.pirl/skills`；工作区从 fixture 拷贝或 `git clone`。
 任务清单字段、产物布局和已知限制见 `eval/README.md`。
@@ -253,6 +298,10 @@ print(res.status)   # "candidate" | "rejected" | "skipped" | "error"
 `/chat/completions` 客户端(`urllib`,不加 HTTP 依赖),`generate.py` 把
 `loop.py` 里留作 stub 的 `generate_skill` 补上——让模型把 run trace 变成
 带留出测试的 `Proposal`。
+
+> 只接 `generator` 时,晋升仍只看生成器自己的样例。生产路径请同时传
+> `evaluator=SkillEvaluator(store)` 与 `require_independent_verification=True`
+> (`pirl run` 默认就是这样),否则提案会因缺少独立用例库被拒——这是有意的。
 
 ```python
 from pirl import ChatClient, client_from_env, SelfGenLoop, SkillStore, generator_from_client
@@ -361,7 +410,9 @@ result = agent.run("summarize this repo")
 ## 关键风险护栏(已内建)
 
 - **skill 噪声爆炸** → `periodic_retire` 退役/裁剪。
-- **自证循环** → 验证门只跑留出样例 `tests/`,不回放成功轨迹。
+- **自证循环** → 提案自带 `tests/` 只做冒烟;晋升必须过评测方留出用例(默认 ≥5 条、与生成样例不重叠、含旧版本回归),不回放成功轨迹。
+- **危险 skill 内容** → 执行前静态审计(`skill_audit`),`block` 级发现直接拒绝;晋升/激活/回滚都重审。
+- **坏版本上线** → 每次晋升存不可变快照 + SHA-256 pin;激活校验 digest;`pirl rollback` 按版本号恢复。
 - **上下文膨胀** → 渐进式披露(正文按需加载)。
 - **漂移** → `Proposal.from_dir` + `verify` 支持定期重验证。
 - **奖励黑客** → 高风险 skill 永远走 `activate` 人工审核(`candidate → active` 无自动通道)。

@@ -2,6 +2,24 @@
 
 本文记录本轮项目审查和后续实现中完成的架构与工程变更。
 
+## 评测任务集:3 → 30
+
+- 新增 27 个 fixture,覆盖 9 类任务:单文件单元测试修复、真实 bug、多文件修改、新功能、重构、边界条件、类型错误、配置/依赖、以及"没有 bug 不要改"的陷阱。全部为小仓库 + pytest,`--validate` 可在不调用模型的情况下验证每题的期望行为。
+- 驱动新增 `guard`:清单可指定不可修改的文件 glob(默认测试文件);改写/删除/新增受保护文件即判 `resolved=false` 并计入 `guard_violations`,堵住"改测试让它通过"。
+- 驱动新增 `verify_before`(fail/pass/any) 与 `--validate`:逐题物化 fixture、跑 verify、比对期望,几秒内发现坏 fixture;新增 `run_verify_command` 统一打分命令执行。
+- 27 个新 fixture 都做过双向检查:修复前 verify 必须失败,套用参考修复后 pytest 必须全绿。
+- 修复真实试跑暴露的写盘崩溃:`results.jsonl` 的 `session` 字段之前存的是 `Path`,不是 JSON 可序列化类型,任何真实 trial 结束写结果时都会 `TypeError`;改为 `latest_session()` 返回字符串并补回归测试。
+
+## 自生成 skill 的验证闭环(防自我欺骗)
+
+- 新增 `pirl/skill_audit.py`:对 `SKILL.md` + `scripts/` 做**执行前**静态审计(指令劫持、破坏性命令、`curl|sh`、凭据读取/外泄、setuid、隐藏 Unicode),`block` 级发现直接拒绝;`skill_digest` 提供稳定的整树 SHA-256,作为版本 pin 的原语。
+- 新增 `pirl/skill_eval.py`:`IndependentCaseBank` 把评测方用例放在 `<skills root>/evaluator/<name>/`(`cases.jsonl` + `origin/author` manifest),循环永不写入;`origin=generator` 的库直接拒绝。`SkillEvaluator` 依次检查安全审计 → 用例库 → 与生成样例输入重叠 → 最小样本数(`PIRL_SKILL_MIN_CASES`,默认 5)→ 独立用例 → 当前 pin 版本用例回归。
+- `Proposal.verify` 改为"先审计、再执行",并把 `run_case` 的 cwd 固定到 skill 目录、`HOME`/`TMPDIR` 指向该目录、剥掉 `*_API_KEY`/`*TOKEN*`/`PIRL_*` 等环境变量。
+- `SkillStore` 增加 `versions/<name>/v<N>/` 不可变快照与 `v<N>.json` 证据(digest / cases / audit / evaluation)、`digest` pin、`verify_integrity`、`previous_version`、`rolled_back_from`、`rollback`、`baseline_cases`;`activate` 重审 + 校验 digest;被拒提案落在 `failed/<name>/`。
+- `SelfGenLoop` 增加 `evaluator` 门(缺库/评测失败不会退化成只看自写 tests);`pirl run` 默认接 `SkillEvaluator(store)` 且要求独立验证。
+- CLI:`pirl audit`、`pirl cases ls|add`、`pirl versions`、`pirl rollback`、`pirl verify --independent`。
+- 测试:新增 `tests/test_skill_audit.py`、`tests/test_skill_eval.py`、`tests/test_skill_gate.py`(证明审计在执行前拦截),并给 lifecycle/loop 补版本 pin、篡改拒绝、回滚、无库拒绝、危险提案拒绝等用例;全量 `374 passed`。
+
 ## uv 依赖分组
 
 - `pyproject.toml` 增加 `[dependency-groups]`：`dev`（pytest）与 `eval`（datasets、swebench）分开，避免为了跑测试就装一整套评测依赖。

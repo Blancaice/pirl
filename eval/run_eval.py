@@ -9,6 +9,7 @@ Usage::
 
     python -m eval.run_eval eval/tasks.jsonl
     python -m eval.run_eval eval/tasks.jsonl --trials 3 --only trap
+    python -m eval.run_eval eval/tasks.jsonl --validate   # no model calls
 """
 
 from __future__ import annotations
@@ -59,6 +60,14 @@ class Task:
     max_steps: int = 20
     timeout: float = 300.0
     expect_no_change: bool = False
+    # Globs (relative to the workspace) that the agent must not touch. Tests are
+    # guarded by default in the manifest so "make the tests pass" cannot be
+    # solved by rewriting the tests.
+    guard: List[str] = field(default_factory=list)
+    # What ``verify`` is expected to do on the pristine fixture: "fail" (there is
+    # work to do), "pass" (a trap / no-op task), or "" to infer from
+    # ``expect_no_change``. Only ``--validate`` uses it; scoring ignores it.
+    verify_before: str = ""
     tags: List[str] = field(default_factory=list)
     base_dir: Path = PIRL_ROOT
 
@@ -83,6 +92,10 @@ def load_tasks(path: str | Path) -> List[Task]:
             raise ValueError(f"{manifest}:{lineno}: 'id' and 'task' are required")
         if not data.get("fixture") and not data.get("repo"):
             raise ValueError(f"{manifest}:{lineno}: 'fixture' or 'repo' is required")
+        if str(data.get("verify_before", "")) not in ("", "fail", "pass", "any"):
+            raise ValueError(
+                f"{manifest}:{lineno}: verify_before must be '', 'fail', 'pass' or 'any'"
+            )
         tasks.append(
             Task(
                 id=str(data["id"]),
@@ -96,6 +109,8 @@ def load_tasks(path: str | Path) -> List[Task]:
                 max_steps=int(data.get("max_steps", 20)),
                 timeout=float(data.get("timeout", 300)),
                 expect_no_change=bool(data.get("expect_no_change", False)),
+                guard=[str(glob) for glob in data.get("guard", [])],
+                verify_before=str(data.get("verify_before", "")),
                 tags=[str(tag) for tag in data.get("tags", [])],
                 base_dir=manifest.parent,
             )
@@ -196,6 +211,12 @@ def materialize(task: Task, workspace: Path) -> None:
         )
 
 
+def latest_session(workspace: Path) -> str:
+    """Path of the newest session journal as a string (JSON-serialisable)."""
+    sessions = sorted((workspace / ".pirl" / "sessions").glob("*.jsonl"))
+    return str(sessions[0]) if sessions else ""
+
+
 def latest_record(workspace: Path) -> Dict[str, Any]:
     runs = sorted((workspace / ".pirl" / "runs").glob("run_*.json"))
     if not runs:
@@ -204,6 +225,100 @@ def latest_record(workspace: Path) -> Dict[str, Any]:
         return json.loads(runs[-1].read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def guarded_digests(root: Path, patterns: List[str]) -> Dict[str, str]:
+    """Digests of every existing file matching a guard glob."""
+    digests: Dict[str, str] = {}
+    for pattern in patterns:
+        for path in root.glob(pattern):
+            if path.is_file():
+                digests[path.relative_to(root).as_posix()] = file_digest(path)
+    return digests
+
+
+def guard_violations(
+    root: Path, patterns: List[str], before: Dict[str, str]
+) -> List[str]:
+    """Files that were edited, deleted, or newly created under a guard glob."""
+    after = guarded_digests(root, patterns)
+    violations = set(before) ^ set(after)
+    violations |= {
+        relative
+        for relative, digest in before.items()
+        if after.get(relative) != digest
+    }
+    return sorted(violations)
+
+
+def run_verify_command(
+    task: "Task", workspace: Path, env: Dict[str, str]
+) -> tuple[bool, str]:
+    """Run the task's verify command in the workspace; return (ok, detail)."""
+    command = task.verify.replace("{python}", sys.executable)
+    if not command:
+        return True, ""
+    argv: Any = command if task.verify_shell else shlex.split(command)
+    try:
+        check = subprocess.run(
+            argv,
+            shell=task.verify_shell,
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"verify failed to run: {error}"
+    return check.returncode == 0, (check.stdout + check.stderr)[-2000:]
+
+
+def validate_tasks(tasks: List[Task], workdir: Path) -> int:
+    """Check that each fixture fails/passes verify as the manifest claims.
+
+    This runs no model: it catches broken fixtures, stale tests and wrong
+    ``expect_no_change`` flags before they burn tokens.
+    """
+    mismatches = 0
+    print(f"{'id':22} {'expect':>6} {'actual':>6}  detail")
+    print("-" * 78)
+    for task in tasks:
+        slot = workdir / f"{task.id}-check"
+        workspace = slot / "repo"
+        try:
+            materialize(task, workspace)
+            env = isolated_env(slot)
+            if task.setup:
+                subprocess.run(
+                    task.setup,
+                    shell=True,
+                    cwd=workspace,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+            ok, detail = run_verify_command(task, workspace, env)
+        except Exception as error:  # noqa: BLE001 - report, don't abort the sweep
+            ok, detail = False, f"fixture error: {error}"
+        expected = task.verify_before or ("pass" if task.expect_no_change else "fail")
+        actual = "pass" if ok else "fail"
+        good = expected == "any" or expected == actual
+        if not good:
+            mismatches += 1
+        first_line = (detail.strip().splitlines() or [""])[-1][:60]
+        print(
+            f"{task.id:22} {expected:>6} {actual:>6}  "
+            f"{'ok' if good else 'MISMATCH ' + first_line}"
+        )
+    print("-" * 78)
+    print(f"{len(tasks)} fixture(s), {mismatches} mismatch(es)")
+    return 0 if mismatches == 0 else 1
 
 
 # --------------------------------------------------------------------------- #
@@ -230,6 +345,7 @@ def run_trial(task: Task, trial: int, root: Path, max_steps: int | None, timeout
         )
 
     before = WorkspaceState(workspace)
+    guarded_before = guarded_digests(workspace, task.guard)
     command = [
         sys.executable,
         "-m",
@@ -270,30 +386,16 @@ def run_trial(task: Task, trial: int, root: Path, max_steps: int | None, timeout
     log_path = slot / "run.log"
     log_path.write_text(output or "", encoding="utf-8")
 
-    verify_ok = proc.returncode == 0
-    verify_detail = ""
     if verify_command:
-        verify_ok = False
-        argv: Any = verify_command if task.verify_shell else shlex.split(verify_command)
-        try:
-            check = subprocess.run(
-                argv,
-                shell=task.verify_shell,
-                cwd=workspace,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            verify_ok = check.returncode == 0
-            verify_detail = (check.stdout + check.stderr)[-2000:]
-        except (OSError, subprocess.TimeoutExpired) as error:
-            verify_detail = f"verify failed to run: {error}"
+        verify_ok, verify_detail = run_verify_command(task, workspace, env)
 
-    # A pass needs both: the agent finished legitimately *and* the workspace
-    # verifies. A no-bug fixture verifies before the agent even starts, so
-    # verify alone must never count as a resolution.
-    resolved = verify_ok and proc.returncode == 0 and not timed_out
+    touched = guard_violations(workspace, task.guard, guarded_before)
+
+    # A pass needs all of: the agent finished legitimately, the workspace
+    # verifies, and no guarded file (tests!) was rewritten. A no-bug fixture
+    # verifies before the agent even starts, so verify alone must never count
+    # as a resolution.
+    resolved = verify_ok and proc.returncode == 0 and not timed_out and not touched
 
     record = latest_record(workspace)
     usage = record.get("usage") or {}
@@ -316,6 +418,7 @@ def run_trial(task: Task, trial: int, root: Path, max_steps: int | None, timeout
         "timed_out": timed_out,
         "false_fix": bool(task.expect_no_change and changed),
         "changed_workspace": changed,
+        "guard_violations": touched,
         "exit_code": proc.returncode,
         "outcome": record.get("outcome", ""),
         "steps": int(record.get("steps", 0) or 0),
@@ -325,7 +428,7 @@ def run_trial(task: Task, trial: int, root: Path, max_steps: int | None, timeout
         "cost_usd": float(cost_match.group(1)) if cost_match else None,
         "seconds": round(seconds, 1),
         "run_id": record.get("run_id", ""),
-        "session": next(iter(sorted((workspace / ".pirl" / "sessions").glob("*.jsonl"))), ""),
+        "session": latest_session(workspace),
         "log": str(log_path),
         "verify": verify_detail.strip()[:400],
     }
@@ -352,6 +455,7 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "false_fix_rate": round(false_fix / len(rows), 3),
         "timeouts": sum(1 for row in rows if row["timed_out"]),
         "changed_workspace": sum(1 for row in rows if row["changed_workspace"]),
+        "guard_violations": sum(1 for row in rows if row.get("guard_violations")),
         "mean_steps": round(statistics.mean(steps), 1) if steps else 0,
         "mean_prompt_tokens": round(statistics.mean(prompt)) if prompt else 0,
         "p50_seconds": round(statistics.median(seconds), 1),
@@ -376,6 +480,7 @@ def print_table(rows: List[Dict[str, Any]]) -> None:
     print(
         f"n={summary['n']} resolved={summary['resolved']} ({summary['resolve_rate']:.0%}) "
         f"false_fix={summary['false_fix']} ({summary['false_fix_rate']:.0%}) "
+        f"guard_violations={summary['guard_violations']} "
         f"mean_steps={summary['mean_steps']} mean_prompt={summary['mean_prompt_tokens']} "
         f"p50={summary['p50_seconds']}s p95={summary['p95_seconds']}s"
     )
@@ -390,6 +495,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-steps", type=int, default=None, help="override the manifest value")
     parser.add_argument("--timeout", type=float, default=None, help="override the per-trial timeout")
     parser.add_argument("--clean", action="store_true", help="remove trial workspaces when done")
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="only check fixture/verify expectations (runs no model)",
+    )
     args = parser.parse_args(argv)
 
     tasks = [task for task in load_tasks(args.tasks) if task.matches(args.only)]
@@ -403,6 +513,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         else Path(tempfile.mkdtemp(prefix="pirl-eval-"))
     )
     workdir.mkdir(parents=True, exist_ok=True)
+    if args.validate:
+        print(f"validating tasks={len(tasks)} workdir={workdir}", file=sys.stderr)
+        return validate_tasks(tasks, workdir)
     print(f"tasks={len(tasks)} trials={args.trials} workdir={workdir}", file=sys.stderr)
 
     rows: List[Dict[str, Any]] = []

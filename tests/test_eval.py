@@ -4,7 +4,17 @@ import json
 
 import pytest
 
-from eval.run_eval import WorkspaceState, load_tasks, summarize, tree_digest
+from eval.run_eval import (
+    Task,
+    WorkspaceState,
+    guard_violations,
+    guarded_digests,
+    latest_session,
+    load_tasks,
+    summarize,
+    tree_digest,
+    validate_tasks,
+)
 from pirl.run_history import RunRecord
 
 
@@ -114,3 +124,84 @@ def test_skills_root_can_be_isolated(monkeypatch, tmp_path):
     store = SkillStore()
     assert store.root == tmp_path / "eval-skills"
     assert store.active_dir.is_dir()
+
+def test_load_tasks_reads_guard_and_verify_before(tmp_path):
+    (tmp_path / "fixtures" / "case").mkdir(parents=True)
+    path = _manifest(
+        tmp_path,
+        {
+            "id": "guard-case",
+            "fixture": "fixtures/case",
+            "task": "fix it",
+            "verify": "{python} -m pytest -q",
+            "guard": ["test_*.py"],
+            "verify_before": "fail",
+            "tags": ["fix"],
+        },
+    )
+    task = load_tasks(path)[0]
+    assert task.guard == ["test_*.py"]
+    assert task.verify_before == "fail"
+
+
+def test_manifest_rejects_unknown_verify_before(tmp_path):
+    (tmp_path / "f").mkdir()
+    path = _manifest(
+        tmp_path, {"id": "x", "fixture": "f", "task": "t", "verify_before": "sometimes"}
+    )
+    with pytest.raises(ValueError, match="verify_before"):
+        load_tasks(path)
+
+
+def test_guard_violations_detect_edit_delete_and_new_file(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("x = 1\n", encoding="utf-8")
+    before = guarded_digests(tmp_path, ["tests/**/*.py"])
+    assert list(before) == ["tests/test_a.py"]
+
+    (tmp_path / "tests" / "test_a.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text("", encoding="utf-8")
+    assert guard_violations(tmp_path, ["tests/**/*.py"], before) == [
+        "tests/conftest.py",
+        "tests/test_a.py",
+    ]
+
+
+def _mini_fixture(tmp_path, *, passing):
+    fixture = tmp_path / "fixtures" / ("passing" if passing else "failing")
+    fixture.mkdir(parents=True)
+    body = "def test_ok():\n    assert True\n" if passing else "def test_ok():\n    assert False\n"
+    (fixture / "test_ok.py").write_text(body, encoding="utf-8")
+    return fixture
+
+
+def _check_task(tmp_path, fixture, *, verify_before):
+    return Task(
+        id="check",
+        task="t",
+        verify="{python} -m pytest -q -p no:cacheprovider",
+        fixture=str(fixture.relative_to(tmp_path)),
+        verify_before=verify_before,
+        base_dir=tmp_path,
+    )
+
+
+def test_validate_tasks_accepts_matching_expectations(tmp_path, capsys):
+    fixture = _mini_fixture(tmp_path, passing=True)
+    assert validate_tasks([_check_task(tmp_path, fixture, verify_before="pass")], tmp_path / "w") == 0
+    fixture = _mini_fixture(tmp_path, passing=False)
+    assert validate_tasks([_check_task(tmp_path, fixture, verify_before="fail")], tmp_path / "w") == 0
+
+
+def test_validate_tasks_flags_a_wrong_expectation(tmp_path):
+    fixture = _mini_fixture(tmp_path, passing=True)
+    assert validate_tasks([_check_task(tmp_path, fixture, verify_before="fail")], tmp_path / "w") == 1
+
+def test_latest_session_is_json_serialisable(tmp_path):
+    sessions = tmp_path / ".pirl" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "20260101T000000_abc.jsonl").write_text("{}\n", encoding="utf-8")
+    value = latest_session(tmp_path)
+    assert isinstance(value, str) and value.endswith(".jsonl")
+    json.dumps({"session": value})
+    assert latest_session(tmp_path / "missing") == ""

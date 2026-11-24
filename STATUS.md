@@ -10,7 +10,7 @@
 pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 
 - **A. skill 一等公民**(照抄 pi):发现 / 校验 / 渐进披露 / `/skill` 展开。
-- **B. 自生成闭环**(自研):失败/重复 → 模型提案(带留出 tests)→ 验证门 → candidate → 人工激活 → 效用退役。
+- **B. 自生成闭环**(自研):失败/重复 → 模型提案 → 安全审计 → 冒烟验证 → 评测方留出用例 + 旧版本回归 → candidate(带版本快照/digest pin)→ 人工激活 → 效用退役;坏版本可 `rollback`。
 - 设计文档:`skill-system-selfgen-design.md`。
 
 ## 已确立的设计原则(来自参考,贯穿代码)
@@ -39,7 +39,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 | `a75899c` | compaction(阈值触发蒸馏旧 tool results) |
 | `2fcb1a9` | 运行时 harness 抽取 + Agent 内核协议化(Protocols)+ rust-exec 沙箱 + 安全默认(bash 默认关/ExecutionPolicy/脱敏/adopt_skill 归因/checkpoint/并行工具) |
 
-## 本轮修复(未提交,325 个用例)
+## 本轮修复(未提交,374 个用例)
 
 - **执行层收敛到单一 bash**:`exec` 从工具表下线(仍保留内部 dispatch),`bash` 可并发、可传 `timeout_seconds`;`--allow-bash` 变成兼容用的 no-op,新增 `--no-bash`。选中 `rust`/`none` 后端时 `bash` 走执行器 argv 通道。
 - **路径边界按 resolved path 判定**:删掉 `/etc|/home|...` 前缀正则,改为命令里绝对路径 `resolve()` 后与工作区比较,工作区自己的路径不再被误杀;补 `~`、`$HOME`、`..` 三类逃逸模式。
@@ -54,12 +54,14 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 - **`.env` 查找**:`pirl` 经常在目标仓库里启动,原先只读当前目录的 `.env`,导致 `~/pirl/.env` 失效;现在依次尝试 cwd → `--cwd` 工作区 → pirl 仓库根,配置失败时打印查找过的路径;`.env` 支持 `export KEY=VALUE`。
 - **一行启动**:`scripts/pirl` 启动器(装到 `~/.local/bin` 后任何目录 `pirl` 直接进 REPL),`python -m pirl` 无参数等价于 `pirl chat`;`PIRL_HOME` 可覆盖仓库位置。
 - **交互模式**:新增 `pirl chat` REPL(流式答复/思考、工具调用与结果单行渲染、`/help /skills /cwd /new /exit`、Ctrl-C 取消当前轮、`--session` 续跑);`ToolFinished` 事件让前端能显示每个工具的结果预览。
-- **评测驱动**:新增 `eval/`(任务清单 `tasks.jsonl`、3 个 fixture、`run_eval.py`)。每 trial 独立工作区 + 独立 `HOME`/`PIRL_SKILLS_ROOT`,打分要求"进程成功 + verify 通过",并单独统计无 bug 任务的 `false_fix`;`RunRecord` 增加 `finished_at/steps/verify_command/verified`,`RunResult` 增加 `steps/verified`。
+- **评测驱动**:新增 `eval/`(任务清单 `tasks.jsonl`、`run_eval.py`)。每 trial 独立工作区 + 独立 `HOME`/`PIRL_SKILLS_ROOT`,打分要求"进程成功 + verify 通过",并单独统计无 bug 任务的 `false_fix`;`RunRecord` 增加 `finished_at/steps/verify_command/verified`,`RunResult` 增加 `steps/verified`。
+- **内置任务集扩到 30 个**:单文件修复(fix-add/fix-mul/fix-slug/fix-stats/fix-sort/fix-duration/fix-cache)、边界(fix-date-range/fix-money/fix-bsearch)、类型(fix-billing/fix-users)、多文件 4、新功能 4、重构 3、配置/依赖 3、无 bug 陷阱 4;新增 `guard`(测试文件不可改,否则判失败)、`verify_before` + `--validate`(不调模型验证 fixture 期望)、以及每个 fixture 的参考修复可验证性检查。
 - **C 部分(工程性)**:并发批次只放行只读命令(含 shell 写检测),`bash` 写串行;`skill-registry.json` 读-改-写加 `fcntl` 建议锁;只读停滞阈值独立为 `2 × no_progress_limit`(默认 6);`--context-budget`/`PIRL_CONTEXT_BUDGET` 可调压缩触发点,默认 24000;`PIRL_COST_*` 或 CLI 参数给出单价后打印 `[cost]`。
 - **B 部分(语义一致)**:路径判定统一到 `PathPolicy`(解析后分类为 workspace / 只读根 / bookkeeping / 外部);技能目录成为只读根,`read_file` 与 `bash cat` 都能真正打开 skill 正文,效用统计改按"碰到的路径"而不是工具名;`bash` 纳入 mutation 集合并缓存指纹(每轮最多走一次);`--verify` 与 `--no-bash`/`--executor none` 在启动时直接报错;历史三工具改为内部工具,人用 `pirl runs|show|search`;journal 落盘走统一 `redaction`。
 - **A 部分(诚实性)**:删掉 `[execution] backend=... approval=...` 横幅——它宣称的审批对宿主 bash 并不生效;`--approval` 的帮助文本、README 与 `ExecutionPolicy` docstring 统一写成"只管后端托管执行"和"词法护栏,不是沙箱"。
 - **循环守卫与 `--max-steps` 解耦**:重复调用、无新证据(只读轮)、无文件进展都会先提示再终止;read-only 轮不再被当成"没有停滞"。
 - 断言更新:新增 exec 不下发、bash 并发、工作区绝对路径放行、`.pirl` 不可读、只读重复收尾、step cap 不禁用守卫 6 组用例。
+- **自生成 skill 验证闭环重做(防自我欺骗)**:新增 `skill_audit.py`(执行前静态审计 + SHA-256 digest)与 `skill_eval.py`(评测方用例库、`origin=generator` 拒绝、≥5 条最小样本、与生成样例输入重叠即拒、旧版本回归);`proposal.verify` 先审计再跑脚本并清空凭据环境变量;`lifecycle` 增加 `versions/` 快照、`digest` pin、激活时 integrity 校验、`rollback`、`failed/` 留存被拒提案;CLI 新增 `audit` / `cases ls|add` / `versions` / `rollback` 与 `verify --independent`;`pirl run` 的自生成闭环默认接 `SkillEvaluator`。
 
 ## 需要做的(按优先级)
 
@@ -89,6 +91,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 ```
 scan / prompt / expand          # Part A:发现 / 渐进披露 / 展开
 init / ls / activate / reject / review / retire / verify   # Part B:生命周期
+verify --independent / audit / cases ls|add / versions / rollback   # 审计 + 独立评测 + 版本
 chat [--cwd] [--max-steps] [--session PATH]              # 交互式 REPL
 run [--cwd] [--max-steps] [--verify CMD] [--no-bash]      # 端到端(bash 默认开,exec 仅内部)
 restore <run_id> [--cwd]        # git 回退
@@ -99,4 +102,5 @@ restore <run_id> [--cwd]        # git 回退
 ```
 PIRL_BASE_URL  PIRL_API_KEY  PIRL_MODEL
 PIRL_EXECUTOR=/path/to/pirl-exec   # 可选:启用 Rust 沙箱
+PIRL_SKILL_MIN_CASES=5             # 晋升所需的最少独立用例数
 ```

@@ -1,4 +1,4 @@
-"""Skill lifecycle state machine and sidecar registry (B1/B2).
+"""Skill lifecycle state machine, sidecar registry, and version pinning (B1/B2).
 
 Four states, carried by *directories* (activation == moving files, simplest and
 most auditable):
@@ -9,12 +9,18 @@ most auditable):
 Directory layout (``~/.pirl/skills/`` by default)::
 
     skills/
-    ├── active/        # only this directory feeds <available_skills>
-    ├── candidate/     # awaiting human activation
-    ├── retired/       # retired, never loaded
-    └── skill-registry.json   # sidecar registry (status + utility stats)
+    ├── active/          # only this directory feeds <available_skills>
+    ├── candidate/       # awaiting human activation
+    ├── retired/         # retired, never loaded
+    ├── failed/          # rejected proposals, kept for post-mortem
+    ├── evaluator/       # evaluator-owned acceptance cases (never written by the loop)
+    ├── versions/        # immutable snapshots: versions/<name>/v<N>/ + v<N>.json
+    └── skill-registry.json   # sidecar registry (status + utility stats + pin)
 
 Skill *files* stay immutable; state and statistics live in the sidecar registry.
+Every promotion snapshots the exact bytes into ``versions/`` and records a
+SHA-256 digest. Activation re-checks that digest, so what runs is what was
+verified; ``rollback`` restores an earlier snapshot by number.
 """
 
 from __future__ import annotations
@@ -22,13 +28,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from dataclasses import MISSING, asdict, dataclass, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .plugins.skills import CONFIG_DIR_NAME
 from .locking import file_lock
+from .proposal import CaseSpec
+from .skill_audit import AuditReport, UnsafeSkillError, audit_skill, skill_digest
 
 STATUS_DRAFT = "draft"
 STATUS_CANDIDATE = "candidate"
@@ -38,6 +46,10 @@ STATUS_RETIRED = "retired"
 ALL_STATUSES = (STATUS_DRAFT, STATUS_CANDIDATE, STATUS_ACTIVE, STATUS_RETIRED)
 
 
+class SkillIntegrityError(RuntimeError):
+    """The bytes on disk no longer match the digest recorded at promotion."""
+
+
 def now_iso() -> str:
     """Current UTC time as an ISO-8601 string (registry timestamps)."""
     return datetime.now(timezone.utc).isoformat()
@@ -45,18 +57,32 @@ def now_iso() -> str:
 
 @dataclass
 class SkillRecord:
-    """A registry entry: lifecycle state + utility statistics.
+    """A registry entry: lifecycle state + utility statistics + version pin.
 
     The utility stats follow the MemRL "Q-value" idea: ``retrievals`` counts how
     often the skill was pulled into a prompt, ``adoptions`` how often the skill
     was adopted (used) at all, ``failures`` the subset of those adoptions where
-    the task failed. ``success_rate`` is ``(adoptions - failures) / adoptions``.
+    the task failed.
+
+    The pin fields make "verified" a durable property of exact bytes:
+    ``version`` + ``digest`` identify the snapshot in ``versions/`` that was
+    verified, ``verified_cases`` records which acceptance cases it passed (the
+    regression baseline), and ``previous_version`` keeps the rollback target.
     """
 
     name: str
     status: str  # draft | candidate | active | retired
     created_at: str
     version: int = 1  # +1 on every revise
+    # --- version pinning / verification evidence ---
+    digest: str = ""  # sha256 of the verified skill tree
+    verified_at: str = ""
+    verified_cases: List[str] = field(default_factory=list)  # case digests
+    audit_digest: str = ""
+    audit_findings: List[str] = field(default_factory=list)
+    previous_version: int = 0
+    pinned_at: str = ""
+    rolled_back_from: int = 0
     # --- utility stats ---
     retrievals: int = 0  # times recalled into the prompt
     adoptions: int = 0  # compatibility alias for explicit applications
@@ -118,13 +144,16 @@ def default_store_root() -> Path:
 
 
 class SkillStore:
-    """Owns the skills directory layout and the sidecar ``skill-registry.json``."""
+    """Owns the skills directory layout, the sidecar registry, and the pins."""
 
     def __init__(self, root: str | Path | None = None) -> None:
         self.root = Path(root) if root is not None else default_store_root()
         self.active_dir = self.root / "active"
         self.candidate_dir = self.root / "candidate"
         self.retired_dir = self.root / "retired"
+        self.failed_dir = self.root / "failed"
+        self.evaluator_dir = self.root / "evaluator"
+        self.versions_dir = self.root / "versions"
         self.registry_path = self.root / "skill-registry.json"
         self.init()
 
@@ -134,7 +163,14 @@ class SkillStore:
 
     def init(self) -> None:
         """Create the directory layout and an empty registry if missing."""
-        for directory in (self.active_dir, self.candidate_dir, self.retired_dir):
+        for directory in (
+            self.active_dir,
+            self.candidate_dir,
+            self.retired_dir,
+            self.failed_dir,
+            self.evaluator_dir,
+            self.versions_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
         if not self.registry_path.exists():
             self._write_registry({})
@@ -190,23 +226,165 @@ class SkillStore:
         return records
 
     # ------------------------------------------------------------------ #
+    # Version snapshots + integrity
+    # ------------------------------------------------------------------ #
+
+    def _snapshot_version(
+        self,
+        name: str,
+        version: int,
+        src_dir: str | Path,
+        *,
+        cases: Sequence[CaseSpec] = (),
+        audit: Optional[AuditReport] = None,
+        evaluation: Any = None,
+        source: str = "",
+    ) -> Dict[str, Any]:
+        """Copy a verified skill tree into ``versions/<name>/v<N>/``.
+
+        The manifest lives beside the snapshot (``v<N>.json``) so it is not part
+        of the digest and cannot be edited by a skill that modifies its own tree.
+        """
+        src = Path(src_dir)
+        dest = self.versions_dir / name / f"v{version}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dest)
+        manifest = {
+            "name": name,
+            "version": version,
+            "digest": skill_digest(dest),
+            "created_at": now_iso(),
+            "source": source,
+            "audit_digest": audit.digest if audit is not None else "",
+            "audit_findings": audit.summary() if audit is not None else [],
+            "cases": [
+                {"input": case.input, "expected": case.expected} for case in cases
+            ],
+            # Evidence, not decoration: this is what the promotion gate saw.
+            "evaluation": (
+                evaluation.to_dict()
+                if evaluation is not None and hasattr(evaluation, "to_dict")
+                else None
+            ),
+        }
+        manifest_path = self.versions_dir / name / f"v{version}.json"
+        temporary = manifest_path.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, manifest_path)
+        return manifest
+
+    def version_manifest(self, name: str, version: int) -> Optional[Dict[str, Any]]:
+        path = self.versions_dir / name / f"v{int(version)}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def version_manifests(self, name: str) -> List[Dict[str, Any]]:
+        """All recorded snapshots for ``name``, oldest first."""
+        directory = self.versions_dir / name
+        if not directory.is_dir():
+            return []
+        manifests: List[Dict[str, Any]] = []
+        for path in directory.glob("v*.json"):
+            try:
+                version = int(path.stem[1:])
+            except ValueError:
+                continue
+            manifest = self.version_manifest(name, version)
+            if manifest is not None:
+                manifests.append(manifest)
+        return sorted(manifests, key=lambda item: int(item.get("version", 0)))
+
+    def verify_integrity(self, name: str) -> Tuple[bool, str]:
+        """Compare the live directory with the digest pinned in the registry."""
+        record = self.get(name)
+        if record is None:
+            return False, f"no registry record for {name!r}"
+        directory = None
+        for candidate in (
+            self.active_dir / name,
+            self.candidate_dir / name,
+        ):
+            if candidate.is_dir():
+                directory = candidate
+                break
+        if directory is None:
+            return False, f"skill directory for {name!r} is missing"
+        if not record.digest:
+            return True, "no pinned digest (legacy record)"
+        actual = skill_digest(directory)
+        if actual != record.digest:
+            return (
+                False,
+                f"digest mismatch for {name!r}: registry {record.digest[:12]}… "
+                f"!= disk {actual[:12]}…",
+            )
+        return True, ""
+
+    def pinned(self, name: str) -> Tuple[int, str]:
+        """(version, digest) currently pinned for a skill; (0, "") if unknown."""
+        record = self.get(name)
+        if record is None:
+            return 0, ""
+        return record.version, record.digest
+
+    # ------------------------------------------------------------------ #
     # Lifecycle transitions
     # ------------------------------------------------------------------ #
 
-    def promote_to_candidate(self, proposal, src_dir: str | Path) -> SkillRecord:
+    def promote_to_candidate(
+        self,
+        proposal,
+        src_dir: str | Path,
+        *,
+        cases: Sequence[CaseSpec] = (),
+        audit: Optional[AuditReport] = None,
+        evaluation: Any = None,
+    ) -> SkillRecord:
         """Move a *verified* proposal dir into ``candidate/<name>/``.
 
         ``src_dir`` is typically a temporary draft dir that has already passed
-        the verification gate. A re-proposal of an existing candidate bumps the
-        version (revise).
+        the verification gate. A re-proposal of an existing skill bumps the
+        version (revise) and keeps the active version as the regression /
+        rollback baseline.
+
+        The tree is snapshotted into ``versions/<name>/v<N>/`` and its digest is
+        recorded, so later tampering is detectable and ``rollback`` can restore
+        the exact bytes.
         """
         self.init()
         src = Path(src_dir)
-        existing = self.get(proposal.name)
+        report = audit if audit is not None else audit_skill(src)
+        if not report.passed:
+            raise UnsafeSkillError(report)
 
+        existing = self.get(proposal.name)
         version = 1
-        if existing is not None and existing.status == STATUS_CANDIDATE:
-            version = existing.version + 1  # revise
+        previous = 0
+        if existing is not None:
+            version = existing.version + 1
+            previous = (
+                existing.version
+                if existing.status in (STATUS_ACTIVE, STATUS_RETIRED)
+                else existing.previous_version
+            )
+
+        manifest = self._snapshot_version(
+            proposal.name,
+            version,
+            src,
+            cases=cases,
+            audit=report,
+            evaluation=evaluation,
+            source="revise" if existing is not None else "proposal",
+        )
 
         dest = self.candidate_dir / proposal.name
         if dest.exists():
@@ -218,42 +396,57 @@ class SkillStore:
             status=STATUS_CANDIDATE,
             created_at=existing.created_at if existing else now_iso(),
             version=version,
-            reviewer=existing.reviewer if existing else "",
-            activate_reason=existing.activate_reason if existing else "",
+            previous_version=previous,
+            digest=manifest["digest"],
+            verified_at=now_iso(),
+            verified_cases=[_case_identity(case) for case in cases],
+            audit_digest=report.digest,
+            audit_findings=report.summary(),
         )
         self._upsert(record)
         return record
 
     def activate(self, name: str, reviewer: str = "", reason: str = "") -> SkillRecord:
-        """Human-in-the-loop: ``candidate/<name>`` -> ``active/<name>``."""
+        """Human-in-the-loop: ``candidate/<name>`` -> ``active/<name>``.
+
+        Re-audits the candidate and refuses to activate bytes that differ from
+        the snapshot that passed verification.
+        """
         self.init()
         src = self.candidate_dir / name
         if not src.exists():
             raise FileNotFoundError(f"candidate skill not found: {name}")
+
+        report = audit_skill(src)
+        if not report.passed:
+            raise UnsafeSkillError(report)
+
+        existing = self.get(name) or SkillRecord(
+            name=name, status=STATUS_CANDIDATE, created_at=now_iso()
+        )
+        actual = skill_digest(src)
+        if existing.digest and actual != existing.digest:
+            raise SkillIntegrityError(
+                f"refusing to activate {name!r}: digest mismatch between the "
+                f"verified snapshot ({existing.digest[:12]}…) and the candidate "
+                f"on disk ({actual[:12]}…)"
+            )
 
         dest = self.active_dir / name
         if dest.exists():
             shutil.rmtree(dest)
         shutil.move(str(src), str(dest))
 
-        existing = self.get(name) or SkillRecord(
-            name=name, status=STATUS_CANDIDATE, created_at=now_iso()
-        )
-        record = SkillRecord(
-            name=name,
+        record = replace(
+            existing,
             status=STATUS_ACTIVE,
-            created_at=existing.created_at,
-            version=existing.version,
-            retrievals=existing.retrievals,
-            adoptions=existing.adoptions,
-            failures=existing.failures,
-            applications=existing.applications,
-            application_successes=existing.application_successes,
-            application_failures=existing.application_failures,
-            unknown_outcomes=existing.unknown_outcomes,
+            digest=actual,
             reviewer=reviewer,
             activate_reason=reason,
             activated_at=now_iso(),
+            pinned_at=now_iso(),
+            audit_digest=report.digest,
+            audit_findings=report.summary(),
         )
         self._upsert(record)
         return record
@@ -273,21 +466,9 @@ class SkillStore:
         existing = self.get(name) or SkillRecord(
             name=name, status=STATUS_ACTIVE, created_at=now_iso()
         )
-        record = SkillRecord(
-            name=name,
+        record = replace(
+            existing,
             status=STATUS_RETIRED,
-            created_at=existing.created_at,
-            version=existing.version,
-            retrievals=existing.retrievals,
-            adoptions=existing.adoptions,
-            failures=existing.failures,
-            applications=existing.applications,
-            application_successes=existing.application_successes,
-            application_failures=existing.application_failures,
-            unknown_outcomes=existing.unknown_outcomes,
-            reviewer=existing.reviewer,
-            activate_reason=existing.activate_reason,
-            activated_at=existing.activated_at,
             retired_at=now_iso(),
             retire_reason=reason,
         )
@@ -309,34 +490,159 @@ class SkillStore:
         existing = self.get(name) or SkillRecord(
             name=name, status=STATUS_CANDIDATE, created_at=now_iso()
         )
-        record = SkillRecord(
-            name=name,
+        record = replace(
+            existing,
             status=STATUS_RETIRED,
-            created_at=existing.created_at,
-            version=existing.version,
-            retrievals=existing.retrievals,
-            adoptions=existing.adoptions,
-            failures=existing.failures,
-            applications=existing.applications,
-            application_successes=existing.application_successes,
-            application_failures=existing.application_failures,
-            unknown_outcomes=existing.unknown_outcomes,
-            reviewer=existing.reviewer,
-            activate_reason=existing.activate_reason,
             retired_at=now_iso(),
             retire_reason=f"rejected: {reason}" if reason else "rejected",
         )
         self._upsert(record)
         return record
 
-    def reject(self, name: str, reason: str = "") -> SkillRecord:
-        """Record a rejected draft (audit only — nothing lands in ``candidate/``)."""
+    def reject(
+        self, name: str, reason: str = "", src_dir: str | Path | None = None
+    ) -> SkillRecord:
+        """Record a rejected proposal (audit trail).
+
+        When ``src_dir`` is given, the rejected draft is moved into
+        ``failed/<name>/`` for post-mortem instead of being deleted — a rejected
+        proposal is evidence about the generator, not garbage.
+        """
         self.init()
-        record = SkillRecord(
-            name=name, status=STATUS_DRAFT, created_at=now_iso(), reject_reason=reason
-        )
+        if src_dir is not None:
+            src = Path(src_dir)
+            if src.exists():
+                dest = self.failed_dir / name
+                if dest.exists():
+                    shutil.rmtree(dest)
+                self.failed_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dest))
+
+        existing = self.get(name)
+        if existing is None:
+            record = SkillRecord(
+                name=name, status=STATUS_DRAFT, created_at=now_iso(),
+                reject_reason=reason,
+            )
+        else:
+            # A rejected revise must not erase the active version's record.
+            record = replace(existing, reject_reason=reason)
         self._upsert(record)
         return record
+
+    # ------------------------------------------------------------------ #
+    # Rollback (version pinning)
+    # ------------------------------------------------------------------ #
+
+    def rollback(
+        self,
+        name: str,
+        to_version: int | None = None,
+        *,
+        reviewer: str = "",
+        reason: str = "",
+    ) -> SkillRecord:
+        """Restore ``versions/<name>/v<to_version>/`` into the live directory.
+
+        Defaults to the recorded ``previous_version``. Works for both an active
+        skill (swaps ``active/``) and a candidate (swaps ``candidate/``). The
+        restored tree is re-audited and its digest is re-pinned.
+        """
+        self.init()
+        record = self.get(name)
+        if record is None:
+            raise FileNotFoundError(f"no registry record for {name!r}")
+        if record.status not in (STATUS_ACTIVE, STATUS_CANDIDATE):
+            raise ValueError(
+                f"rollback only applies to active or candidate skills; "
+                f"{name!r} is {record.status}"
+            )
+
+        target = int(to_version) if to_version is not None else (
+            record.previous_version or record.version - 1
+        )
+        if target <= 0:
+            raise ValueError(f"no previous version recorded for {name!r}")
+        snapshot = self.versions_dir / name / f"v{target}"
+        if not snapshot.is_dir():
+            raise FileNotFoundError(
+                f"no snapshot for {name!r} v{target} in {self.versions_dir / name}"
+            )
+        manifest = self.version_manifest(name, target) or {}
+
+        report = audit_skill(snapshot)
+        if not report.passed:
+            raise UnsafeSkillError(report)
+
+        live = (
+            self.active_dir / name
+            if record.status == STATUS_ACTIVE
+            else self.candidate_dir / name
+        )
+        if live.exists():
+            shutil.rmtree(live)
+        shutil.copytree(snapshot, live)
+
+        restored = replace(
+            record,
+            version=target,
+            previous_version=max(0, target - 1),
+            digest=skill_digest(live),
+            pinned_at=now_iso(),
+            rolled_back_from=record.version,
+            reviewer=reviewer or record.reviewer,
+            activate_reason=reason or record.activate_reason,
+            audit_digest=report.digest,
+            audit_findings=report.summary(),
+        )
+        # The manifest is read so a corrupt snapshot pair fails loudly instead
+        # of silently restoring bytes with no provenance.
+        if manifest.get("version") not in (None, target):
+            raise SkillIntegrityError(
+                f"snapshot manifest for {name!r} v{target} is inconsistent"
+            )
+        self._upsert(restored)
+        return restored
+
+    # ------------------------------------------------------------------ #
+    # Regression baseline
+    # ------------------------------------------------------------------ #
+
+    def baseline_cases(self, name: str) -> Tuple[int, Tuple[CaseSpec, ...]]:
+        """Acceptance cases that the currently pinned version already passed.
+
+        A new candidate must keep passing these even if the evaluator's bank has
+        since been rewritten, which is what makes a regression *comparable*.
+        """
+        record = self.get(name)
+        if record is None:
+            return 0, ()
+        if record.status == STATUS_ACTIVE:
+            version = record.version
+        elif record.status == STATUS_CANDIDATE:
+            version = record.previous_version
+        else:
+            version = 0
+        if version <= 0:
+            return 0, ()
+        manifest = self.version_manifest(name, version)
+        if not manifest:
+            return 0, ()
+        cases: List[CaseSpec] = []
+        for payload in manifest.get("cases", []) or []:
+            if isinstance(payload, dict):
+                cases.append(
+                    CaseSpec(
+                        input=str(payload.get("input", "")),
+                        expected=str(payload.get("expected", "")),
+                    )
+                )
+        return int(version), tuple(cases)
+
+    def baseline_passed_digests(self, name: str) -> List[str]:
+        """Recorded case digests for the pinned version (audit/debug surface)."""
+        record = self.get(name)
+        return list(record.verified_cases) if record is not None else []
 
     # ------------------------------------------------------------------ #
     # Utility statistics (B6)
@@ -454,3 +760,24 @@ class SkillStore:
         from .plugins.skills import discover_skills
 
         return discover_skills(self.active_dir, "path")
+
+
+def _case_identity(case: CaseSpec) -> str:
+    """Digest of one case, used for ``SkillRecord.verified_cases``."""
+    from .skill_eval import case_digest
+
+    return case_digest(case)
+
+
+__all__ = [
+    "ALL_STATUSES",
+    "STATUS_ACTIVE",
+    "STATUS_CANDIDATE",
+    "STATUS_DRAFT",
+    "STATUS_RETIRED",
+    "SkillIntegrityError",
+    "SkillRecord",
+    "SkillStore",
+    "default_store_root",
+    "now_iso",
+]

@@ -16,16 +16,25 @@ B4 — a proposal is a skill *directory* that must carry tests:
 
 B5 — the verification gate runs the *held-out* examples, never the successful
 trace, so a skill cannot "prove itself" by replaying what just worked.
+
+That is only the *first* gate. The examples here are still the generator's own,
+so promotion additionally requires evaluator-owned cases and a regression check
+(``pirl.skill_eval``), and every proposal is statically audited for dangerous
+content before any of its scripts run (``pirl.skill_audit``).
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Sequence
+
+from .plugins.skills import validate_name, MAX_DESCRIPTION_LENGTH
+from .skill_audit import audit_skill
 
 # --------------------------------------------------------------------------- #
 # B3 — trigger sources
@@ -36,6 +45,18 @@ OUTCOME_FAILURE = "failure"
 
 # Canonical runnable entrypoint that verification exercises.
 ENTRYPOINT = "scripts/run"
+
+# Variable-name markers stripped from the environment before generated code runs.
+_SENSITIVE_ENV_MARKERS = (
+    "API_KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PIRL_",
+    "AWS_",
+    "SSH_",
+)
 
 
 @dataclass(frozen=True)
@@ -112,6 +133,26 @@ class Proposal:
     scripts: Dict[str, str] = field(default_factory=dict)
     disable_model_invocation: bool = False
 
+    def validate(self, *, strict: bool = False) -> List[str]:
+        """Validate untrusted model output before it reaches the store."""
+        errors = validate_name(self.name)
+        if not isinstance(self.description, str) or not self.description.strip():
+            errors.append("description is required")
+        elif len(self.description) > MAX_DESCRIPTION_LENGTH:
+            errors.append("description is too long")
+        if not isinstance(self.body, str) or not self.body.strip():
+            errors.append("body is required")
+        if strict and len(self.tests) < 3:
+            errors.append("strict verification requires at least 3 generated cases")
+        for filename in self.scripts:
+            path = Path(filename)
+            if path.is_absolute() or ".." in path.parts or not filename.strip():
+                errors.append(f"script path escapes scripts/: {filename!r}")
+        for index, case in enumerate(self.tests, 1):
+            if not isinstance(case.input, str) or not isinstance(case.expected, str):
+                errors.append(f"case {index} must contain string input and expected output")
+        return errors
+
     def render_skill_md(self) -> str:
         """Render the full ``SKILL.md`` (frontmatter + body)."""
         fm = f"name: {self.name}\ndescription: {self.description}"
@@ -130,6 +171,7 @@ class Proposal:
             scripts_dir.mkdir(exist_ok=True)
             for filename, content in self.scripts.items():
                 path = scripts_dir / filename
+                path.parent.resolve().relative_to(scripts_dir.resolve())
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
                 path.chmod(0o755)
@@ -219,8 +261,27 @@ class VerificationResult:
     reason: str = ""
 
 
+def _case_environment() -> Dict[str, str]:
+    """A copy of the environment with credentials and harness knobs removed.
+
+    Generated code is untrusted: it should not be able to read the API keys that
+    are about to be used to ask the model for the *next* proposal.
+    """
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not any(marker in key.upper() for marker in _SENSITIVE_ENV_MARKERS)
+    }
+
+
 def run_case(entrypoint: Path, case: CaseSpec, *, timeout: int = 10) -> tuple[str, str]:
     """Run the entrypoint script with ``case.input`` on stdin; return (stdout, error)."""
+    directory = entrypoint.parent
+    cwd = directory.parent if directory.name == "scripts" else directory
+    env = _case_environment()
+    # ``~`` and temp files must resolve inside the skill while its code runs.
+    env["HOME"] = str(cwd)
+    env["TMPDIR"] = str(cwd)
     try:
         proc = subprocess.run(
             [str(entrypoint)],
@@ -228,6 +289,8 @@ def run_case(entrypoint: Path, case: CaseSpec, *, timeout: int = 10) -> tuple[st
             text=True,
             capture_output=True,
             timeout=timeout,
+            cwd=str(cwd),
+            env=env,
         )
     except FileNotFoundError:
         return "", f"entrypoint not executable: {entrypoint}"
@@ -241,19 +304,51 @@ def run_case(entrypoint: Path, case: CaseSpec, *, timeout: int = 10) -> tuple[st
     return proc.stdout, ""
 
 
+def verify_cases(
+    proposal: Proposal,
+    cases: Sequence[CaseSpec],
+    *,
+    work_dir: str | Path,
+    entrypoint: str = ENTRYPOINT,
+    timeout: int = 10,
+) -> VerificationResult:
+    """Run evaluator-owned cases against an already materialized proposal.
+
+    These cases must come from outside the model-generated Proposal. Keeping
+    this as a separate API makes it impossible for callers to accidentally
+    claim that generated examples are hidden examples.
+    """
+    entry = Path(work_dir) / entrypoint
+    if not cases:
+        return VerificationResult(False, [], "no independent cases supplied")
+    results: List[CaseResult] = []
+    for index, case in enumerate(cases, start=1):
+        actual, error = run_case(entry, case, timeout=timeout)
+        results.append(CaseResult(index, error == "" and actual.strip() == case.expected.strip(), case.expected, actual, error))
+    return VerificationResult(
+        all(result.passed for result in results), results,
+        "" if all(result.passed for result in results) else "independent tests failed",
+    )
+
+
 def verify(
     proposal: Proposal,
     *,
     work_dir: str | Path | None = None,
     entrypoint: str = ENTRYPOINT,
     timeout: int = 10,
+    strict: bool = False,
 ) -> VerificationResult:
     """Run the proposal's held-out examples independently.
 
     The proposal is materialized into ``work_dir`` (a temp dir when omitted) and
     every ``tests/case_N.in`` is fed to ``scripts/run``; its stdout must match
-    ``tests/case_N.out``. Never replays the originating trace.
+    ``tests/case_N.out``. Never replays the originating trace. A static safety
+    audit runs *before* any generated code executes.
     """
+    validation = proposal.validate(strict=strict)
+    if validation:
+        return VerificationResult(False, [], "; ".join(validation))
     if not proposal.tests:
         return VerificationResult(False, [], "proposal carries no tests")
 
@@ -264,6 +359,10 @@ def verify(
 
     try:
         proposal.materialize(work_dir)
+
+        audit = audit_skill(work_dir)
+        if not audit.passed:
+            return VerificationResult(False, [], audit.reason())
 
         entry = work_dir / entrypoint
         if not entry.is_file():

@@ -31,6 +31,7 @@ from .plugins.skills import (
     validate_name,
 )
 from .lifecycle import (
+    SkillIntegrityError,
     SkillRecord,
     SkillStore,
     default_store_root,
@@ -46,6 +47,22 @@ from .proposal import (
     verify,
 )
 from .plugins.self_generation import LoopResult, SelfGenLoop
+from .skill_audit import (
+    AuditReport,
+    Finding,
+    UnsafeSkillError,
+    audit_skill,
+    audit_text,
+    skill_digest,
+)
+from .skill_eval import (
+    CaseBankError,
+    EvaluationReport,
+    IndependentCaseBank,
+    MIN_INDEPENDENT_CASES,
+    SkillEvaluator,
+    case_digest,
+)
 from .llm import (
     ChatClient,
     Completion,
@@ -155,6 +172,20 @@ __all__ = [
     # Part B — closed loop
     "LoopResult",
     "SelfGenLoop",
+    # Part B — safety audit + independent evaluation + version pinning
+    "AuditReport",
+    "Finding",
+    "UnsafeSkillError",
+    "audit_skill",
+    "audit_text",
+    "skill_digest",
+    "CaseBankError",
+    "EvaluationReport",
+    "IndependentCaseBank",
+    "MIN_INDEPENDENT_CASES",
+    "SkillEvaluator",
+    "case_digest",
+    "SkillIntegrityError",
     # LLM client
     "ChatClient",
     "Completion",

@@ -27,7 +27,7 @@ from .plugins.compaction import (
     estimate_context_tokens,
 )
 from .context import ContextManager, ContextView
-from .session import SessionManager, strip_runtime_keys
+from .session import SessionManager, stable_hash, strip_runtime_keys
 from .lifecycle import SkillStore
 from .llm import ChatClient, ToolSpec, Usage
 from .plugins.self_generation import LoopResult, SelfGenLoop
@@ -415,6 +415,31 @@ class Agent:
         if model and model != session.last_model():
             session.append_model_change(provider, model)
 
+    def _runtime_identity(self, tool_specs: Sequence[Any], system_message: str) -> Dict[str, Any]:
+        """Return the immutable inputs needed to reproduce this run."""
+        tools = [
+            {"name": spec.name, "description": spec.description, "parameters": spec.parameters}
+            for spec in tool_specs
+        ]
+        skill_hashes: Dict[str, str] = {}
+        for skill in self.skills:
+            try:
+                payload = Path(skill.path).read_bytes()
+            except OSError:
+                payload = b""
+            skill_hashes[skill.name] = hashlib.sha256(payload).hexdigest()
+        return {
+            "cwd": str(getattr(self.tools, "workspace", "")),
+            "provider": str(getattr(self.client, "base_url", "") or ""),
+            "model": str(getattr(self.client, "model", "") or ""),
+            "systemPromptHash": hashlib.sha256(system_message.encode("utf-8")).hexdigest(),
+            "toolSchemaHash": stable_hash(tools),
+            "toolSchema": tools,
+            "skillHashes": skill_hashes,
+            "maxSteps": self.max_steps,
+            "contextBudget": self.context_budget,
+        }
+
     @staticmethod
     def _looks_like_overflow(detail: str) -> bool:
         lowered = str(detail).lower()
@@ -506,6 +531,29 @@ class Agent:
             return "<unavailable>"
         return digest.hexdigest()
 
+    def _workspace_identity_hash(self) -> str:
+        """Content-only baseline hash for replay metadata.
+
+        Kept separate from the loop's progress fingerprint so recording a run
+        does not change the loop's latency/progress semantics.
+        """
+        workspace = getattr(self.tools, "workspace", None) if self.tools is not None else None
+        if workspace is None:
+            return ""
+        root = Path(workspace)
+        digest = hashlib.sha256()
+        skip = {".git", ".pirl", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
+        try:
+            for path in sorted(root.rglob("*")):
+                relative = path.relative_to(root)
+                if any(part in skip for part in relative.parts) or not path.is_file():
+                    continue
+                digest.update(str(relative).encode("utf-8"))
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+        except OSError:
+            return "<unavailable>"
+        return digest.hexdigest()
+
     def _evidence_key(self, name: str, args: Dict[str, Any]) -> str:
         """Identity of one observation; repeating it adds nothing new.
 
@@ -582,6 +630,13 @@ class Agent:
             trace = []
         self._record_model_identity(session)
         tool_specs = self._tool_specs()
+        system_message = self._system_message() if self.prompt_builder is None else self._system_message()
+        runtime_identity = self._runtime_identity(tool_specs, system_message)
+        session.append_runtime_identity(runtime_identity)
+        session.append_run_start(run_id, {
+            **runtime_identity,
+            "workspaceHash": self._workspace_identity_hash(),
+        })
         started = time.monotonic()
         tool_calls = 0
         repeat_count = 0
@@ -604,6 +659,12 @@ class Agent:
             if view.compaction is not None:
                 self._persist_compaction(session, view.compaction)
             wire_messages = strip_runtime_keys(view.messages)
+            session.append_model_request(
+                step,
+                stable_hash(wire_messages),
+                str(runtime_identity["toolSchemaHash"]),
+                wire_messages,
+            )
             self._emit(StepStart(step, self.max_steps))
             try:
                 if self.stream and hasattr(self.client, "stream"):
@@ -611,6 +672,7 @@ class Agent:
                 else:
                     completion = self.client.complete(wire_messages, tools=tool_specs)
             except Exception as error:
+                session.append_model_error(str(error))
                 recovery = self._recover_overflow(session, user_message, str(error))
                 if recovery == "retry":
                     continue
@@ -814,6 +876,7 @@ class Agent:
                         "messages": session.build_context(),
                         "entries": list(session.entries),
                         "trace": [t.__dict__ for t in trace],
+                        "identity": runtime_identity,
                     }
                 )
             # The fingerprint walks the whole workspace, so it is only consulted

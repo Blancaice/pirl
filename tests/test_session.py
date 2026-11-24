@@ -162,6 +162,25 @@ def test_runtime_only_keys_never_reach_the_provider(tmp_path):
     assert "_usage" not in strip_runtime_keys(journal)[-1]
 
 
+def test_runtime_identity_and_replay_metadata_are_durable(tmp_path):
+    session = SessionManager.create(tmp_path / "replay.jsonl", cwd=str(tmp_path), model="m")
+    session.append_runtime_identity({"toolSchemaHash": "abc", "systemPromptHash": "def"})
+    session.append_run_start("run-1", {"workspaceHash": "base"})
+    session.append_model_request(
+        1, "request-hash", "abc", [{"role": "user", "content": "task"}]
+    )
+    session.append_message({
+        "role": "assistant",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "finish", "arguments": "{}"}}],
+    })
+    session.append_message({"role": "tool", "tool_call_id": "c1", "content": "ok"})
+    replay = SessionManager.open(tmp_path / "replay.jsonl").replay()
+    assert replay["ok"] is True
+    assert replay["requests"][0]["requestHash"] == "request-hash"
+    assert replay["requests"][0]["messages"][0]["content"] == "task"
+    assert replay["identity"]["runtime"]["toolSchemaHash"] == "abc"
+
+
 # ---------------------------------------------------------------------------
 # Deterministic accounting and cut points
 # ---------------------------------------------------------------------------

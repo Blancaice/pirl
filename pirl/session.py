@@ -29,6 +29,7 @@ Entry types
 from __future__ import annotations
 
 import json
+import hashlib
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,6 +53,12 @@ def now_iso() -> str:
 
 def _new_id() -> str:
     return uuid.uuid4().hex[:8]
+
+
+def stable_hash(value: Any) -> str:
+    """Hash canonical JSON so replay metadata is independent of formatting."""
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class SessionError(Exception):
@@ -325,6 +332,30 @@ class SessionManager:
             }
         )
 
+    def append_runtime_identity(self, identity: Mapping[str, Any]) -> Dict[str, Any]:
+        """Record the immutable runtime contract used by a run."""
+        return self._append({"type": "runtime_identity", "identity": dict(identity)})
+
+    def append_run_start(self, run_id: str, identity: Mapping[str, Any]) -> Dict[str, Any]:
+        """Record per-run inputs without changing the session header."""
+        return self._append({"type": "run_start", "runId": str(run_id), "identity": dict(identity)})
+
+    def append_model_request(
+        self,
+        step: int,
+        request_hash: str,
+        tool_schema_hash: str,
+        messages: Iterable[Mapping[str, Any]] = (),
+    ) -> Dict[str, Any]:
+        return self._append({
+            "type": "model_request", "step": int(step),
+            "requestHash": str(request_hash), "toolSchemaHash": str(tool_schema_hash),
+            "messages": [redact_message(message) for message in messages],
+        })
+
+    def append_model_error(self, error: str) -> Dict[str, Any]:
+        return self._append({"type": "model_error", "error": redact_text(str(error)[:2000])})
+
     def import_messages(self, messages: Iterable[Mapping[str, Any]]) -> None:
         for message in messages:
             self.append_message(message)
@@ -458,12 +489,17 @@ class SessionManager:
 
     def identity(self) -> Dict[str, Any]:
         """Facts that make a journal replay safe (or not)."""
+        runtime = {}
+        for entry in self.branch():
+            if entry.get("type") == "runtime_identity":
+                runtime = dict(entry.get("identity") or {})
         return {
             "session_id": self.session_id,
             "cwd": self.cwd,
             "model": self.last_model(),
             "entries": len(self.entries),
             "leaf_id": self._leaf_id,
+            "runtime": runtime,
         }
 
     def identity_mismatch(self, *, cwd: Optional[str] = None, model: Optional[str] = None) -> List[str]:
@@ -474,6 +510,47 @@ class SessionManager:
         if model is not None and self.last_model() and model != self.last_model():
             mismatched.append("model")
         return mismatched
+
+    def replay(self, leaf_id: Optional[str] = None) -> Dict[str, Any]:
+        """Validate the journal's causal chain and return replay metadata.
+
+        Replay is intentionally read-only. It does not call the provider or
+        execute tools; it proves that the recorded branch is structurally
+        replayable and exposes the exact model-request hashes for an external
+        deterministic replayer to compare.
+        """
+        path = self.branch(leaf_id)
+        errors: List[str] = []
+        seen: set[str] = set()
+        calls: set[str] = set()
+        requests: List[Dict[str, Any]] = []
+        for entry in path:
+            entry_id = str(entry.get("id", ""))
+            if entry_id in seen:
+                errors.append(f"duplicate entry id: {entry_id}")
+            if entry_id:
+                seen.add(entry_id)
+            parent = entry.get("parentId")
+            if parent is not None and str(parent) not in seen:
+                errors.append(f"missing parent for entry: {entry_id}")
+            if entry.get("type") == "model_request":
+                requests.append(dict(entry))
+            message = entry.get("message") or {}
+            for call in message.get("tool_calls") or []:
+                call_id = str(call.get("id", ""))
+                if call_id:
+                    calls.add(call_id)
+            if message.get("role") == "tool":
+                call_id = str(message.get("tool_call_id", ""))
+                if call_id and call_id not in calls:
+                    errors.append(f"tool result has no preceding call: {call_id}")
+        return {
+            "ok": not errors,
+            "errors": errors,
+            "messages": self.build_context(leaf_id),
+            "requests": requests,
+            "identity": self.identity(),
+        }
 
     def stats(self) -> Dict[str, Any]:
         kinds: Dict[str, int] = {}
