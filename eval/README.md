@@ -35,7 +35,7 @@ python -m eval.run_eval my-tasks.jsonl --workdir /tmp/pirl-eval
 # 方式 A：uv（有 uv.lock，推荐）
 curl -LsSf https://astral.sh/uv/install.sh | sh   # 已安装可跳过
 uv sync --group dev                               # 只装 PyYAML + pytest，不装 eval 组
-uv run python -m pytest -q                        # 422 passed
+uv run python -m pytest -q                        # 454 passed
 uv run python -m eval.run_eval eval/tasks.jsonl --validate
 
 # 方式 B：venv + pip
