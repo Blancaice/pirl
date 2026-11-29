@@ -13,7 +13,7 @@ skill cannot prove itself by replaying the trace it was distilled from.
 from __future__ import annotations
 
 import json
-import re
+from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 from .llm import ChatClient
@@ -33,15 +33,36 @@ PROPOSAL_CONTRACT = (
     "}\n"
     '"scripts" and "disable_model_invocation" are optional. '
     '"tests" is required: give 3-5 held-out (input, expected) cases that a fresh '
-    "run of scripts/run can check independently of the original trace."
+    "run of scripts/run can check independently of the original trace.\n"
+    "How a case is executed (this protocol is fixed, do not invent CLI flags): "
+    "scripts/run is run with NO arguments, the case input is piped to its stdin, "
+    "and its stdout must equal the case expected text (leading/trailing "
+    "whitespace is ignored). Use a python3 shebang and the standard library only, "
+    "and read the whole input from stdin."
 )
 
 
-def _render_trace(trace: Sequence) -> str:
+def _render_trace(trace: Sequence, *, limit: int = 1500, result_limit: int = 300) -> str:
+    """Render tool calls with arguments *and* what the tool answered.
+
+    Names alone are not enough to distill a skill: the arguments carry the code
+    the agent wrote, and the results carry what the repository said back -- the
+    source that was read, the assertion that failed. Without the results the
+    generator can only guess the project's convention.
+    """
     lines: List[str] = []
     for item in trace:
         if hasattr(item, "name"):
-            lines.append(f"- {item.name}")
+            arguments = str(getattr(item, "args", "") or "")
+            if len(arguments) > limit:
+                arguments = arguments[:limit] + "…"
+            line = f"- {item.name} {arguments}".rstrip()
+            result = str(getattr(item, "result", "") or "")
+            if result:
+                if len(result) > result_limit:
+                    result = result[:result_limit] + "…"
+                line += "\n  ← " + result.replace("\n", "\n    ")
+            lines.append(line)
         else:
             lines.append(f"- {item}")
     return "\n".join(lines) if lines else "(empty)"
@@ -63,16 +84,58 @@ def build_generation_messages(trace: Sequence, outcome: str) -> List[Dict[str, A
     ]
 
 
-def _extract_json(text: str) -> Any:
-    """Pull the first JSON object out of (possibly fenced) model output."""
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1)
+def _strip_outer_fence(text: str) -> str:
+    """Remove a fence only when it wraps the whole answer.
+
+    A proposal's markdown body legitimately contains code fences. The old code
+    searched for the *first* fenced block anywhere in the text, so a body with an
+    example block truncated the JSON and such proposals were rejected as
+    unparseable.
+    """
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    body = stripped[3:]
+    if "\n" in body:
+        body = body.split("\n", 1)[1]  # drop the language tag
+    end = body.rfind("```")
+    if end != -1:
+        body = body[:end]
+    return body.strip()
+
+
+def _first_object(text: str) -> str:
+    """Slice out the first balanced ``{...}``, ignoring braces inside strings."""
     start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    if start == -1:
         raise ValueError("no JSON object found in model output")
-    return json.loads(text[start : end + 1])
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    raise ValueError("unterminated JSON object in model output")
+
+
+def _extract_json(text: str) -> Any:
+    """Pull the first JSON object out of (possibly fenced, possibly chatty) output."""
+    return json.loads(_first_object(_strip_outer_fence(text)))
 
 
 def parse_proposal_json(text: str) -> Proposal:
@@ -126,12 +189,36 @@ def parse_proposal_json(text: str) -> Proposal:
     )
 
 
-def generator_from_client(client: ChatClient) -> SkillGenerator:
-    """Return a ``SkillGenerator`` backed by a real model client."""
+def generator_from_client(
+    client: ChatClient,
+    *,
+    attempts: int = 2,
+    raw_path: "str | Path | None" = None,
+) -> SkillGenerator:
+    """Return a ``SkillGenerator`` backed by a real model client.
+
+    Model output is occasionally truncated or wrapped in prose. ``attempts``
+    retries the same contract before giving up, and ``raw_path`` keeps the last
+    unparsed answer so a failure can be investigated instead of guessed at.
+    """
 
     def generate(trace: Sequence, outcome: str) -> Proposal:
         messages = build_generation_messages(trace, outcome)
-        completion = client.complete(messages)
-        return parse_proposal_json(completion.text)
+        last_error: ValueError | None = None
+        for _attempt in range(max(1, attempts)):
+            completion = client.complete(messages)
+            text = str(getattr(completion, "text", "") or "")
+            try:
+                return parse_proposal_json(text)
+            except ValueError as error:
+                last_error = error
+                if raw_path is not None:
+                    target = Path(raw_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text, encoding="utf-8")
+        raise ValueError(
+            f"generator returned no usable proposal after {max(1, attempts)} attempt(s): "
+            f"{last_error}"
+        )
 
     return generate

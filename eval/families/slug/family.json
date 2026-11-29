@@ -1,0 +1,62 @@
+{
+  "name": "slug",
+  "skill_name": "slugify-text",
+  "description": "Turn text into URL slugs (lowercase, hyphenated). Use for slugs, links, titles, tags.",
+  "seed": {
+    "fixture": "seed",
+    "prompt": "运行测试，修复 slug.py 里的 slugify；不要修改测试文件。",
+    "verify": "{python} -m pytest -q -p no:cacheprovider"
+  },
+  "heldout": [
+    {
+      "id": "links",
+      "fixture": "heldout/links",
+      "module": "url_slug",
+      "function": "url_slug",
+      "check": "checks/links_test.py",
+      "prompt": "在 url_slug.py 中实现 url_slug(text)，保持项目已有的 slug 生成规范。不要创建测试文件。"
+    },
+    {
+      "id": "titles",
+      "fixture": "heldout/titles",
+      "module": "title_slug",
+      "function": "title_slug",
+      "check": "checks/titles_test.py",
+      "prompt": "在 title_slug.py 中补全 title_slug(text)，保持项目已有的 slug 生成规范。不要创建测试文件。"
+    },
+    {
+      "id": "tags",
+      "fixture": "heldout/tags",
+      "module": "tag_slug",
+      "function": "tag_slug",
+      "prompt": "在 tag_slug.py 中实现 tag_slug(text)，保持项目已有的 slug 生成规范。不要创建测试文件。",
+      "check": "checks/tags_test.py"
+    },
+    {
+      "id": "paths",
+      "fixture": "heldout/paths",
+      "module": "path_slug",
+      "function": "path_slug",
+      "prompt": "在 path_slug.py 中实现 path_slug(path)：按 / 切分后逐段套用项目已有的 slug 规范，空段丢弃，再用 / 连接。不要创建测试文件。",
+      "check": "checks/paths_test.py"
+    },
+    {
+      "id": "campaigns",
+      "fixture": "heldout/campaigns",
+      "module": "campaign_slug",
+      "function": "campaign_slug",
+      "prompt": "在 campaign_slug.py 中实现 campaign_slug(parts)：对每个元素套用项目已有的 slug 规范后去掉空串，再用 - 连接。不要创建测试文件。",
+      "check": "checks/campaigns_test.py"
+    }
+  ],
+  "bank": "bank.jsonl",
+  "hidden": "hidden.jsonl",
+  "control": {
+    "id": "wordcount",
+    "fixture": "../control",
+    "module": "wordcount",
+    "function": "count_words",
+    "check": "../checks/control_test.py",
+    "prompt": "在 wordcount.py 中实现 count_words(text)：返回按空白分隔的单词数；空字符串返回 0。不要创建测试文件。"
+  }
+}

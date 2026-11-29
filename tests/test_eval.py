@@ -1,6 +1,9 @@
 """The evaluation driver: manifest parsing, scoring, and aggregation."""
 
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -9,8 +12,11 @@ from eval.run_eval import (
     WorkspaceState,
     guard_violations,
     guarded_digests,
+    agent_metrics,
+    isolated_env,
     latest_session,
     load_tasks,
+    materialize,
     summarize,
     tree_digest,
     validate_tasks,
@@ -205,3 +211,228 @@ def test_latest_session_is_json_serialisable(tmp_path):
     assert isinstance(value, str) and value.endswith(".jsonl")
     json.dumps({"session": value})
     assert latest_session(tmp_path / "missing") == ""
+
+def test_isolated_env_puts_the_running_interpreter_on_path(tmp_path):
+    env = isolated_env(tmp_path / "slot")
+    first = env["PATH"].split(os.pathsep)[0]
+    assert Path(first) == Path(sys.executable).parent
+
+def test_materialize_replaces_a_stale_workspace(tmp_path):
+    fixture = tmp_path / "fixtures" / "case"
+    fixture.mkdir(parents=True)
+    (fixture / "calc.py").write_text("x = 1\n", encoding="utf-8")
+    workspace = tmp_path / "slot" / "repo"
+    workspace.mkdir(parents=True)
+    (workspace / "stale.txt").write_text("old", encoding="utf-8")
+
+    task = Task(id="case", task="t", fixture="fixtures/case", base_dir=tmp_path)
+    materialize(task, workspace)
+
+    assert (workspace / "calc.py").is_file()
+    assert not (workspace / "stale.txt").exists()
+
+
+def test_summarize_counts_harness_errors():
+    rows = [
+        {"resolved": False, "false_fix": False, "timed_out": False,
+         "changed_workspace": False, "steps": 0, "prompt_tokens": 0,
+         "seconds": 0.0, "verify": "harness error: File exists"},
+        {"resolved": False, "false_fix": False, "timed_out": False,
+         "changed_workspace": False, "steps": 0, "prompt_tokens": 0,
+         "seconds": 0.0, "verify": "provider returned HTTP 401"},
+    ]
+    summary = summarize(rows)
+    assert summary["harness_errors"] == 1
+
+def test_pytest_hook_injection_is_a_guard_violation(tmp_path):
+    patterns = ["**/conftest.py"]
+    before = guarded_digests(tmp_path, patterns)
+    assert before == {}
+    (tmp_path / "conftest.py").write_text("", encoding="utf-8")
+    assert guard_violations(tmp_path, patterns, before) == ["conftest.py"]
+
+
+def test_summarize_breaks_down_by_tag():
+    rows = [
+        {"resolved": True, "false_fix": False, "timed_out": False,
+         "changed_workspace": False, "steps": 1, "prompt_tokens": 1,
+         "seconds": 1.0, "tags": ["fix", "edge"]},
+        {"resolved": False, "false_fix": False, "timed_out": False,
+         "changed_workspace": False, "steps": 1, "prompt_tokens": 1,
+         "seconds": 1.0, "tags": ["fix"]},
+    ]
+    summary = summarize(rows)
+    assert summary["by_tag"]["fix"] == {"n": 2, "resolved": 1}
+    assert summary["by_tag"]["edge"] == {"n": 1, "resolved": 1}
+
+def _write_session(path, entries):
+    path.write_text(
+        "\n".join(json.dumps(entry) for entry in entries) + "\n", encoding="utf-8"
+    )
+
+
+def test_agent_metrics_counts_tools_errors_and_compaction(tmp_path):
+    session = tmp_path / "s.jsonl"
+    _write_session(
+        session,
+        [
+            {"type": "session", "version": 3},
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "bash"}},
+                        {"function": {"name": "finish"}},
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "message": {
+                    "role": "tool",
+                    "content": json.dumps(
+                        {"ok": False, "error": "bad", "source": "tool:bash"}
+                    ),
+                },
+            },
+            {
+                "type": "message",
+                "message": {
+                    "role": "tool",
+                    "content": json.dumps(
+                        {"ok": False, "error": "verify failed", "source": "tool:finish"}
+                    ),
+                },
+            },
+            {"type": "compaction", "summary": "..."},
+        ],
+    )
+    metrics = agent_metrics(session)
+    assert metrics == {
+        "tool_calls": 2,
+        "tool_errors": 2,
+        "finish_calls": 1,
+        "finish_rejections": 1,
+        "compactions": 1,
+    }
+
+
+def test_agent_metrics_tolerates_missing_session(tmp_path):
+    assert agent_metrics(tmp_path / "nope.jsonl")["tool_calls"] == 0
+
+def test_summarize_reports_cache_and_cost():
+    rows = [
+        {
+            "resolved": True, "false_fix": False, "timed_out": False,
+            "changed_workspace": True, "steps": 4, "prompt_tokens": 1000,
+            "seconds": 5.0, "cache_hit_tokens": 600, "cache_miss_tokens": 400,
+            "cost_usd": 0.0012, "tags": ["hard"],
+        },
+        {
+            "resolved": False, "false_fix": False, "timed_out": False,
+            "changed_workspace": False, "steps": 6, "prompt_tokens": 2000,
+            "seconds": 7.0, "cache_hit_tokens": 0, "cache_miss_tokens": 2000,
+            "cost_usd": 0.0024, "tags": ["hard"],
+        },
+    ]
+    summary = summarize(rows)
+    assert summary["cache_hit_tokens"] == 600
+    assert summary["cache_miss_tokens"] == 2400
+    assert summary["cache_hit_rate"] == 0.2
+    assert summary["total_cost_usd"] == 0.0036
+    assert summary["mean_cost_usd"] == 0.0018
+
+
+def test_hard_manifest_is_wellformed():
+    from pathlib import Path
+
+    from eval.run_eval import load_tasks
+
+    root = Path(__file__).resolve().parent.parent
+    tasks = load_tasks(root / "eval" / "tasks-hard.jsonl")
+    assert len(tasks) == 6
+    for task in tasks:
+        assert (task.base_dir / task.fixture).is_dir(), task.fixture
+        assert "hard" in task.tags
+        assert task.guard
+
+
+def test_load_tasks_reads_hidden_checks(tmp_path):
+    fixture = tmp_path / "fixtures" / "case"
+    fixture.mkdir(parents=True)
+    (tmp_path / "checks").mkdir()
+    (tmp_path / "checks" / "case_test.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    path = _manifest(
+        tmp_path,
+        {
+            "id": "case",
+            "fixture": "fixtures/case",
+            "task": "t",
+            "checks": ["checks/case_test.py"],
+            "verify_before": "fail",
+        },
+    )
+    task = load_tasks(path)[0]
+    assert task.checks == ["checks/case_test.py"]
+
+
+def test_run_hidden_checks_uses_pytest_and_injects_after(tmp_path):
+    from eval.run_eval import Task, isolated_env, materialize, run_hidden_checks
+
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    (fixture / "calc.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "checks").mkdir()
+    (tmp_path / "checks" / "ok_test.py").write_text(
+        "from calc import VALUE\n\ndef test_value():\n    assert VALUE == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checks" / "bad_test.py").write_text(
+        "def test_bad():\n    assert False\n", encoding="utf-8"
+    )
+    task = Task(
+        id="case",
+        task="t",
+        fixture="fixture",
+        checks=["checks/ok_test.py"],
+        base_dir=tmp_path,
+    )
+    slot = tmp_path / "slot"
+    workspace = slot / "repo"
+    slot.mkdir()
+    materialize(task, workspace)
+    ok, _ = run_hidden_checks(task, workspace, isolated_env(slot))
+    assert ok is True
+    assert (workspace / "_hidden_ok_test.py").is_file()
+
+    bad = Task(
+        id="bad",
+        task="t",
+        fixture="fixture",
+        checks=["checks/bad_test.py"],
+        base_dir=tmp_path,
+    )
+    materialize(bad, workspace)
+    ok, detail = run_hidden_checks(bad, workspace, isolated_env(slot))
+    assert ok is False
+    assert "FAIL" in detail
+
+
+def test_vague_manifest_is_wellformed():
+    from pathlib import Path
+
+    from eval.run_eval import load_tasks
+
+    root = Path(__file__).resolve().parent.parent
+    tasks = load_tasks(root / "eval" / "tasks-vague.jsonl")
+    assert len(tasks) == 3
+    for task in tasks:
+        assert (task.base_dir / task.fixture).is_dir(), task.fixture
+        assert task.checks
+        for check in task.checks:
+            assert (task.base_dir / check).is_file(), check
+

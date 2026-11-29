@@ -179,8 +179,8 @@ def verify(proposal) -> bool:
 def evaluate(proposal) -> bool:
     # 第二层(晋升):评测方留出用例 + 最小样本 + 旧版本回归 + 安全审计
     audit(proposal)              # 执行前扫危险内容,block 直接拒绝
-    assert no_overlap(proposal)  # 独立用例与生成样例输入不得重叠
-    assert len(bank) >= 5        # 少量样例不算泛化
+    independent = exclude_inputs(bank, proposal.tests)  # 重叠不计入
+    assert len(independent) >= 5  # 少量样例不算泛化
     assert all(run(c) == c.expected for c in bank)
     assert all(run(c) == c.expected for c in pinned_cases)  # 回归
 ```
@@ -289,9 +289,9 @@ versions/<name>/
 ## 关键风险与护栏
 
 - **skill 噪声爆炸**:库无限膨胀 → 检索退化 → 每次召错 skill。→ 必须带退役/裁剪。
-- **自证循环**:在成功轨迹上验证自己的 skill。→ 提案自带样例只做冒烟;晋升必须过评测方独立用例库(≥5 条、与生成样例输入不重叠)。
+- **自证循环**:在成功轨迹上验证自己的 skill。→ 提案自带样例只做冒烟;晋升必须过评测方独立用例库(与生成样例重叠的用例剔除后 ≥5 条)。
 - **自我打分**:生成器同时设计 skill 和 tests。→ 用例库由评测方维护(`evaluator/`),`origin=generator` 的库直接拒绝。
-- **少量样例冒充泛化**:→ 最小独立样本数 + 输入重叠检测 + 旧版本回归。
+- **少量样例冒充泛化**:→ 重叠用例剔除后的最小独立样本数 + 旧版本回归。
 - **危险 skill 内容**:→ 执行前静态审计,`block` 级拒绝;跑用例时清空凭据环境变量。
 - **版本回退**:→ 每次晋升存不可变快照 + digest pin,激活校验,`rollback` 按版本号恢复。
 - **上下文膨胀**:skill 正文泄漏进每个请求。→ 渐进式披露。

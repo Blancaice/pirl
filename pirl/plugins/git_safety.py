@@ -39,11 +39,13 @@ class GitSnapshot:
         )
 
 
-def _git(workspace: str | Path, *args: str) -> str:
+def _git(workspace: str | Path, *args: str, strip: bool = True) -> str:
     proc = subprocess.run(
         ["git", *args], cwd=str(workspace), capture_output=True, text=True
     )
-    return proc.stdout.strip()
+    # A patch is whitespace-significant: stripping its trailing newline makes
+    # ``git apply`` fail with "corrupt patch" for multi-line diffs.
+    return proc.stdout.strip() if strip else proc.stdout
 
 
 def is_git(workspace: str | Path) -> bool:
@@ -68,7 +70,7 @@ def snapshot(workspace: str | Path) -> Optional[GitSnapshot]:
         # instead of silently destroying them. Untracked files are handled by
         # an explicit refusal in restore because their contents need separate
         # archival (and should not be guessed).
-        dirty_patch = _git(workspace, "diff", "HEAD", "--binary")
+        dirty_patch = _git(workspace, "diff", "HEAD", "--binary", strip=False)
         return GitSnapshot(
             branch=_git(workspace, "branch", "--show-current"),
             head=_git(workspace, "rev-parse", "HEAD"),

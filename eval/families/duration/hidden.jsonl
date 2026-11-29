@@ -1,0 +1,4 @@
+{"input": "10s", "expected": "10"}
+{"input": "2m", "expected": "120"}
+{"input": "1h1m1s", "expected": "3661"}
+{"input": "0s", "expected": "0"}

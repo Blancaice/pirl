@@ -205,3 +205,49 @@ def test_client_from_env_builds_client():
     )
     assert client.base_url == "https://api.example.com/v1"
     assert client.model == "m"
+
+def test_usage_tracks_cache_and_hit_rate():
+    from pirl.llm import Usage
+
+    usage = Usage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        cache_hit_tokens=60,
+        cache_miss_tokens=40,
+    )
+    assert usage.cache_hit_rate == 0.6
+    combined = usage + usage
+    assert combined.cache_hit_tokens == 120
+    assert combined.cache_miss_tokens == 80
+    assert combined.cache_hit_rate == 0.6
+
+
+def test_usage_from_deepseek_cache_payload():
+    from pirl.llm import _usage_from_payload
+
+    usage = _usage_from_payload(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "total_tokens": 105,
+            "prompt_cache_hit_tokens": 70,
+            "prompt_cache_miss_tokens": 30,
+        }
+    )
+    assert (usage.cache_hit_tokens, usage.cache_miss_tokens) == (70, 30)
+    assert usage.cache_hit_rate == 0.7
+
+
+def test_usage_from_openai_cached_details():
+    from pirl.llm import _usage_from_payload
+
+    usage = _usage_from_payload(
+        {
+            "prompt_tokens": 90,
+            "completion_tokens": 10,
+            "total_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 45},
+        }
+    )
+    assert (usage.cache_hit_tokens, usage.cache_miss_tokens) == (45, 45)

@@ -314,6 +314,7 @@ class EvaluationReport:
     regressions: Tuple[CaseResult, ...] = ()
     bank_cases: Tuple[CaseSpec, ...] = ()
     bank_size: int = 0
+    independent_cases: int = 0
     shared_inputs: int = 0
     min_cases: int = MIN_INDEPENDENT_CASES
     baseline_version: int = 0
@@ -328,6 +329,7 @@ class EvaluationReport:
             "reason": self.reason,
             "digest": self.digest,
             "bank_size": self.bank_size,
+            "independent_cases": self.independent_cases,
             "shared_inputs": self.shared_inputs,
             "min_cases": self.min_cases,
             "baseline_version": self.baseline_version,
@@ -370,12 +372,6 @@ class SkillEvaluator:
     def _audit(self, directory: Path) -> AuditReport:
         return audit_skill(directory)
 
-    def _shared_inputs(
-        self, proposal: Proposal, banked: BankedCases
-    ) -> int:
-        generated = {input_key(case.input) for case in proposal.tests}
-        return sum(1 for case in banked.cases if input_key(case.input) in generated)
-
     # ------------------------------------------------------------------ #
     # Gate
     # ------------------------------------------------------------------ #
@@ -404,24 +400,33 @@ class SkillEvaluator:
                 min_cases=self.min_cases,
             )
 
-        shared = self._shared_inputs(proposal, banked)
-        if shared:
-            return EvaluationReport(
-                False,
-                f"case bank shares {shared} input(s) with the proposal's own examples; "
-                "independent cases must be authored without the generator's examples",
-                digest=digest, audit=audit, bank_size=len(banked.cases),
-                shared_inputs=shared, min_cases=self.min_cases,
-            )
+        # A case the generator also wrote cannot count as independent evidence
+        # (otherwise 5 copies of its own examples would look like a bank).
+        # Coincidental shared inputs are excluded; what matters is that enough
+        # *independent* cases remain.
+        generated_inputs = {input_key(case.input) for case in proposal.tests}
+        independent_cases = tuple(
+            case for case in banked.cases if input_key(case.input) not in generated_inputs
+        )
+        shared = len(banked.cases) - len(independent_cases)
 
         # 3. A handful of examples is not generalisation: demand a real bank.
-        if len(banked.cases) < self.min_cases:
+        if len(independent_cases) < self.min_cases:
+            if shared:
+                reason = (
+                    f"case bank shares {shared} input(s) with the proposal's own "
+                    f"examples; only {len(independent_cases)} independent case(s) "
+                    f"remain, at least {self.min_cases} required"
+                )
+            else:
+                reason = (
+                    f"case bank has {len(banked.cases)} case(s); at least "
+                    f"{self.min_cases} independent cases are required"
+                )
             return EvaluationReport(
-                False,
-                f"case bank has {len(banked.cases)} case(s); at least "
-                f"{self.min_cases} independent cases are required",
-                digest=digest, audit=audit, bank_size=len(banked.cases),
-                min_cases=self.min_cases,
+                False, reason, digest=digest, audit=audit,
+                bank_size=len(banked.cases), independent_cases=len(independent_cases),
+                shared_inputs=shared, min_cases=self.min_cases,
             )
 
         entry = directory / ENTRYPOINT
@@ -432,7 +437,7 @@ class SkillEvaluator:
             )
 
         # 4. Independent cases.
-        independent = verify_cases(proposal, banked.cases, work_dir=directory)
+        independent = verify_cases(proposal, independent_cases, work_dir=directory)
         if not independent.passed:
             failures = sum(1 for r in independent.results if not r.passed)
             return EvaluationReport(
@@ -467,8 +472,10 @@ class SkillEvaluator:
             audit=audit,
             cases=tuple(independent.results),
             regressions=regressions,
-            bank_cases=banked.cases,
+            bank_cases=independent_cases,
             bank_size=len(banked.cases),
+            independent_cases=len(independent_cases),
+            shared_inputs=shared,
             min_cases=self.min_cases,
             baseline_version=baseline_version,
             baseline_cases=len(baseline_cases),

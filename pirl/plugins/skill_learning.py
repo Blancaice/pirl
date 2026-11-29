@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ..proposal import Proposal
+from ..proposal import Proposal, repeated_operation_pattern
 
 EXCLUDED = {
     "infra": ("connection", "network", "provider returned http", "cannot reach provider", "service unavailable"),
@@ -25,10 +25,44 @@ def classify_failure(message: str) -> str:
     return "task"
 
 
+# The deterministic loop guards all mean the same thing: the run made no
+# progress and was stopped. They differ only in which guard won the race, so
+# they must share one failure class -- otherwise "stuck" arrives as three
+# near-miss signatures and the threshold is never reached.
+STUCK_MESSAGES = frozenset(
+    {
+        "no new evidence",
+        "no file or test progress",
+        "repeated tool call detected",
+        "max steps exceeded",
+    }
+)
+
+
+def failure_class(message: str) -> str:
+    """Normalized identity of one failure, independent of the trace.
+
+    The trace deliberately plays no part. Empirically the tail of a stuck run is
+    not stable (``bash,bash`` / ``write_file,bash,read_file`` / ``bash,bash,bash``
+    for the same task), so hashing any part of it turns one recurring failure
+    into several near-misses and the threshold is never reached. The ledger is
+    workspace-scoped, which is what keeps unrelated projects apart.
+    """
+    normalized = re.sub(r"\b\d+\b", "#", message.lower()).strip()[:1000]
+    if normalized in STUCK_MESSAGES:
+        return "stuck"
+    # ``finish(success=false)`` closes with no message; it is the model giving
+    # up, not a stuck guard, but it is still a real task failure.
+    return normalized or "gave-up"
+
+
 def failure_signature(message: str, trace: Sequence[Any]) -> str:
-    normalized = re.sub(r"\b\d+\b", "#", message.lower())[:1000]
-    names = [getattr(call, "name", str(call)) for call in trace]
-    payload = json.dumps({"message": normalized, "tools": names}, sort_keys=True)
+    """Stable cross-run identity for one failure pattern.
+
+    The pattern is the failure class alone; ``trace`` is accepted for call-site
+    compatibility and intentionally not hashed (see :func:`failure_class`).
+    """
+    payload = json.dumps({"message": failure_class(message)}, sort_keys=True)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -76,8 +110,14 @@ class SkillLearningPlugin:
         self.result = None
         if outcome != "failure" or not verification_failed or classify_failure(message) != "task":
             return
+        # A run that gets stuck repeating the exact same non-read operation is
+        # a local learning signal; it should not require three whole failed
+        # tasks before producing a candidate. Cross-run failure accumulation
+        # remains the higher-confidence fallback below.
+        repeated_operation = repeated_operation_pattern(trace, n=3)
         signature = failure_signature(message, trace)
-        if self.candidates.record(signature, message, run_id) < self.threshold:
+        failure_count = self.candidates.record(signature, message, run_id)
+        if not repeated_operation and failure_count < self.threshold:
             return
         try:
             proposal = self.generator(trace, message)

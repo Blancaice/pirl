@@ -4,8 +4,7 @@ from pirl.proposal import (
     CaseSpec,
     Proposal,
     ToolCall,
-    repeated_tool_pattern,
-    should_propose,
+    repeated_operation_pattern,
     verify,
     verify_cases,
 )
@@ -30,40 +29,14 @@ def make_proposal(name="upper", script=None, tests=None):
 # --------------------------------------------------------------------------- #
 
 
-def test_should_propose_on_failure():
-    assert should_propose([], "failure") is False
-
-
-def test_should_propose_on_repeated_pattern():
-    trace = [ToolCall("bash"), ToolCall("bash"), ToolCall("bash")]
-    assert should_propose(trace, "success") is True
-
-
-def test_should_propose_on_user_request():
-    assert should_propose([], "success", user_requested=True) is True
-
-
-def test_should_not_propose_clean_success():
-    assert should_propose([ToolCall("bash"), ToolCall("read")], "success") is False
-
-
-def test_repeated_tool_pattern_single_tool():
-    assert repeated_tool_pattern(["bash", "bash", "bash"], 3) is True
-    assert repeated_tool_pattern(["bash", "bash"], 3) is False
-
-
-def test_repeated_tool_pattern_repeating_pair():
-    trace = ["bash", "read", "bash", "read", "bash", "read"]
-    assert repeated_tool_pattern(trace, 3) is True
-
-
-def test_repeated_tool_pattern_accepts_toolcall_objects():
-    trace = [ToolCall("a"), ToolCall("a"), ToolCall("a")]
-    assert repeated_tool_pattern(trace, 3) is True
-
-
-def test_repeated_tool_pattern_no_repetition():
-    assert repeated_tool_pattern(["a", "b", "c", "d"], 3) is False
+def test_repeated_operation_pattern_uses_arguments_and_ignores_reads():
+    same = [ToolCall("bash", '{"command":"pytest -q"}') for _ in range(3)]
+    assert repeated_operation_pattern(same) is True
+    different = [ToolCall("bash", '{"command":"pytest -q"}'),
+                 ToolCall("bash", '{"command":"pytest -q -x"}'),
+                 ToolCall("bash", '{"command":"pytest -q"}')]
+    assert repeated_operation_pattern(different) is False
+    assert repeated_operation_pattern([ToolCall("read_file", "{}") for _ in range(3)]) is False
 
 
 # --------------------------------------------------------------------------- #

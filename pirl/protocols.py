@@ -7,7 +7,7 @@ persistence or policy.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 
 class ModelProvider(Protocol):

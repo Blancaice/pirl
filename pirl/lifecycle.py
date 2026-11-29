@@ -302,6 +302,13 @@ class SkillStore:
                 manifests.append(manifest)
         return sorted(manifests, key=lambda item: int(item.get("version", 0)))
 
+    def pinned(self, name: str) -> Tuple[int, str]:
+        """(version, digest) currently pinned for a skill; (0, "") if unknown."""
+        record = self.get(name)
+        if record is None:
+            return 0, ""
+        return record.version, record.digest
+
     def verify_integrity(self, name: str) -> Tuple[bool, str]:
         """Compare the live directory with the digest pinned in the registry."""
         record = self.get(name)
@@ -327,13 +334,6 @@ class SkillStore:
                 f"!= disk {actual[:12]}…",
             )
         return True, ""
-
-    def pinned(self, name: str) -> Tuple[int, str]:
-        """(version, digest) currently pinned for a skill; (0, "") if unknown."""
-        record = self.get(name)
-        if record is None:
-            return 0, ""
-        return record.version, record.digest
 
     # ------------------------------------------------------------------ #
     # Lifecycle transitions
@@ -638,11 +638,6 @@ class SkillStore:
                     )
                 )
         return int(version), tuple(cases)
-
-    def baseline_passed_digests(self, name: str) -> List[str]:
-        """Recorded case digests for the pinned version (audit/debug surface)."""
-        record = self.get(name)
-        return list(record.verified_cases) if record is not None else []
 
     # ------------------------------------------------------------------ #
     # Utility statistics (B6)

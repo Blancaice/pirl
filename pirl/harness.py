@@ -67,10 +67,17 @@ class TaskHarness:
             steps=getattr(result, "steps", 0),
             verify_command=spec.verify or "",
             verified=getattr(result, "verified", None),
-            trace=[{"tool": tc.name, "args": tc.args} for tc in result.trace],
-            usage={"prompt_tokens": result.usage.prompt_tokens,
-                   "completion_tokens": result.usage.completion_tokens,
-                   "total_tokens": result.usage.total_tokens},
+            trace=[
+                {"tool": tc.name, "args": tc.args, **({"result": tc.result} if tc.result else {})}
+                for tc in result.trace
+            ],
+            usage={
+                "prompt_tokens": result.usage.prompt_tokens,
+                "completion_tokens": result.usage.completion_tokens,
+                "total_tokens": result.usage.total_tokens,
+                "cache_hit_tokens": getattr(result.usage, "cache_hit_tokens", 0),
+                "cache_miss_tokens": getattr(result.usage, "cache_miss_tokens", 0),
+            },
             git=git.to_dict() if git else None,
             execution=(
                 {

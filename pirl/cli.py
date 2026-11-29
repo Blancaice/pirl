@@ -135,6 +135,24 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("query")
     search.add_argument("--cwd", default=".")
 
+    fork = sub.add_parser(
+        "fork", help="copy a session path into a new session file (a new chain)"
+    )
+    fork.add_argument("source", help="session JSONL to fork")
+    fork.add_argument("target", help="new session JSONL (must not exist)")
+    fork.add_argument(
+        "--from",
+        dest="from_entry",
+        default=None,
+        help="entry id to continue from (default: the source head)",
+    )
+
+    gc = sub.add_parser(
+        "gc", help="report (or delete) object-store blobs no session references"
+    )
+    gc.add_argument("--cwd", default=".")
+    gc.add_argument("--apply", action="store_true", help="delete orphans (default: dry run)")
+
     chat = sub.add_parser("chat", help="interactive REPL over the agent loop")
     chat.add_argument("--cwd", default=".")
     chat.add_argument("--max-steps", type=int, default=TEMP_MAX_STEPS)
@@ -164,12 +182,19 @@ def _build_parser() -> argparse.ArgumentParser:
             "0 disables the cap"
         ),
     )
+    run.add_argument(
+        "--no-progress-limit",
+        type=int,
+        default=None,
+        help="turns without file/test progress before the loop guard trips (default 3)",
+    )
     run.add_argument("--max-total-tokens", type=int, default=None)
     run.add_argument("--max-runtime-seconds", type=float, default=None)
     run.add_argument("--max-tool-calls", type=int, default=None)
     run.add_argument("--max-cost-usd", type=float, default=None)
     run.add_argument("--input-cost-per-1k", type=float, default=None)
     run.add_argument("--output-cost-per-1k", type=float, default=None)
+    run.add_argument("--cache-hit-cost-per-1k", type=float, default=None)
     run.add_argument(
         "--no-bash",
         action="store_true",
@@ -188,7 +213,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "execution backend: auto (bwrap sandbox, fail if unavailable), "
-            "sandbox (bwrap, fail if unavailable), direct, none, rust, or a plugin name"
+            "sandbox (bwrap, fail if unavailable), direct, none, or a plugin name"
         ),
     )
     run.add_argument(
@@ -865,7 +890,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from .execution import ApprovalExecutor, PolicyExecutor, builtin_executor_registry
     from .session import SessionManager, default_session_path
     from .tools import ExecutionPolicy, ToolRegistry, builtin_tools
-    from .rust_exec import RustExecutor
     from .sandbox import BwrapExecutor, sandbox_network_enabled
 
     def render_step(event) -> str:
@@ -930,11 +954,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 network=sandbox_network,
                 read_roots=(store.active_dir, root / ".pirl" / "skills"),
             ),
-        )
-    rust_binary = os.environ.get("PIRL_EXECUTOR", "").strip()
-    if rust_binary:
-        executors.register(
-            "rust", lambda root: RustExecutor(rust_binary, root)
         )
     executor_name = args.executor
     if executor_name in ("auto", "sandbox"):
@@ -1002,18 +1021,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # A model-generated proposal may only run its own examples as a basic
     # smoke test. Promotion requires an evaluator-owned verifier; without one
     # it is deliberately rejected instead of becoming a candidate.
+    def generate_skill(trace, outcome):
+        proposal = generator_from_client(client)(trace, outcome)
+        # Evaluation can pin the route name so its evaluator-owned bank is
+        # available before the failure trigger fires. This does not affect
+        # trigger selection or any verification gate.
+        forced_name = os.environ.get("PIRL_SELF_GEN_NAME", "").strip()
+        forced_description = os.environ.get("PIRL_SELF_GEN_DESCRIPTION", "").strip()
+        if forced_name:
+            proposal.name = forced_name
+        if forced_description:
+            proposal.description = forced_description
+        return proposal
+
     loop = SelfGenLoop(
         store,
-        generator=generator_from_client(client),
+        generator=generate_skill,
         evaluator=SkillEvaluator(store),
         require_independent_verification=True,
     )
     learning = SkillLearningPlugin(
         FailureCandidateStore(workspace / ".pirl" / "failure-candidates.json"),
-        generator_from_client(client),
+        generate_skill,
         threshold=int(os.environ.get("PIRL_SKILL_FAILURE_THRESHOLD", "3")),
         proposal_handler=lambda proposal: loop.on_run_end(
-            [], "success", proposal=proposal, user_requested=True
+            [], "success", proposal=proposal
         ),
     )
     session_path = (
@@ -1065,6 +1097,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     output_cost = args.output_cost_per_1k
     if output_cost is None:
         output_cost = _float_env("PIRL_COST_OUTPUT_PER_1K")
+    cache_cost = getattr(args, "cache_hit_cost_per_1k", None)
+    if cache_cost is None:
+        cache_cost = _float_env("PIRL_COST_CACHE_HIT_PER_1K")
     stream_enabled = not args.no_stream
 
     renderer = MarkdownRenderer(sys.stdout)
@@ -1094,6 +1129,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         memory=read_memory(workspace),
         session=session,
         max_steps=max_steps,
+        no_progress_limit=(
+            args.no_progress_limit if getattr(args, "no_progress_limit", None) else 3
+        ),
         verify_command=args.verify,
         max_total_tokens=args.max_total_tokens,
         max_runtime_seconds=args.max_runtime_seconds,
@@ -1134,12 +1172,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         renderer.flush()
     usage = result.usage
     print(
-        f"[usage] ↑{usage.prompt_tokens} ↓{usage.completion_tokens} Σ{usage.total_tokens}",
+        f"[usage] ↑{usage.prompt_tokens} ↓{usage.completion_tokens} Σ{usage.total_tokens} "
+        f"cache={usage.cache_hit_tokens}/{usage.cache_miss_tokens}",
         file=sys.stderr,
     )
     if input_cost is not None and output_cost is not None:
+        hit = usage.cache_hit_tokens
+        miss = usage.cache_miss_tokens or max(0, usage.prompt_tokens - hit)
+        cache_price = cache_cost if cache_cost is not None else input_cost
         cost = (
-            usage.prompt_tokens / 1000 * input_cost
+            miss / 1000 * input_cost
+            + hit / 1000 * cache_price
             + usage.completion_tokens / 1000 * output_cost
         )
         print(f"[cost] ${cost:.4f}", file=sys.stderr)
@@ -1203,6 +1246,39 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fork(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .session import SessionError, SessionManager
+
+    source = Path(args.source).expanduser().resolve()
+    target = Path(args.target).expanduser().resolve()
+    if not source.is_file():
+        print(f"pirl: session not found: {source}", file=sys.stderr)
+        return 2
+    try:
+        forked = SessionManager.open(source).fork(target, args.from_entry)
+    except SessionError as error:
+        print(f"pirl: {error}", file=sys.stderr)
+        return 2
+    print(
+        f"forked {source} -> {forked.store.path} (head {forked.head_id})",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .objects import collect_garbage
+
+    report = collect_garbage(Path(args.cwd).expanduser().resolve(), apply=args.apply)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
     from pathlib import Path
 
@@ -1240,6 +1316,8 @@ def main(argv: Optional[list] = None) -> int:
         "runs": _cmd_runs,
         "show": _cmd_show,
         "search": _cmd_search,
+        "fork": _cmd_fork,
+        "gc": _cmd_gc,
         "verify": _cmd_verify,
         "audit": _cmd_audit,
         "versions": _cmd_versions,

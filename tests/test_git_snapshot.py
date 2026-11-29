@@ -56,3 +56,15 @@ def test_is_git(tmp_path):
     assert not is_git(tmp_path)
     _init_git(tmp_path)
     assert is_git(tmp_path)
+
+def test_restore_preserves_multiline_preexisting_changes(tmp_path):
+    _init_git(tmp_path)
+    (tmp_path / "a.txt").write_text("preexisting line\nsecond line\n", encoding="utf-8")
+    snap = snapshot(tmp_path)
+    (tmp_path / "a.txt").write_text("agent change\n", encoding="utf-8")
+
+    restore(tmp_path, snap)
+
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == (
+        "preexisting line\nsecond line\n"
+    )

@@ -40,6 +40,21 @@ def may_mutate(tool_call: Any, args: Any) -> bool:
     return False
 
 
+def evidence_preview(result: ToolResult, limit: int = 400) -> str:
+    """Head of a tool result, for the trace the skill generator reads.
+
+    ``result_preview`` deliberately shows one line (progress display). A skill
+    generator needs the opposite: the *content* the repository answered with --
+    the source it read, the assertion that failed -- otherwise it can only see
+    what the agent tried and has to guess the convention.
+    """
+    text = _ANSI_RE.sub("", (result.error or result.content or "")).strip()
+    if not text:
+        return ""
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text[:limit]
+
+
 def result_preview(result: ToolResult, limit: int = 160) -> str:
     text = _ANSI_RE.sub("", (result.error or result.content or "")).strip()
     if not text:
@@ -49,6 +64,8 @@ def result_preview(result: ToolResult, limit: int = 160) -> str:
         for line in text.splitlines()
         if line.strip() and not line.strip().startswith(("[exit ", "[stderr]"))
     ]
+    if not lines:
+        return ""
     return (lines[0] if result.error else lines[-1])[:limit]
 
 

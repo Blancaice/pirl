@@ -51,6 +51,22 @@ class ToolResult:
         return json.dumps(payload, ensure_ascii=False)
 
 
+_URL_RE = re.compile(r"https?://[^\s'\"`]+")
+_LOCAL_URL_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#].*)?$")
+
+
+def _local_http_allowed(command: str) -> bool:
+    """Localhost HTTP is allowed only when the host opts in (eval oracles)."""
+    if os.environ.get("PIRL_ALLOW_LOCAL_HTTP") != "1":
+        return False
+    urls = [url.rstrip("',;)]}") for url in _URL_RE.findall(command)]
+    if urls:
+        return all(_LOCAL_URL_RE.match(url) for url in urls)
+    # Policy runs before shell expansion, so ``curl $ORACLE_URL/...`` has no
+    # literal URL yet. Allow it only through the opted-in oracle variable.
+    return "ORACLE_URL" in command
+
+
 @dataclass(frozen=True)
 class ExecutionPolicy:
     """A lexical guard in front of the shell, not a sandbox.
@@ -60,7 +76,7 @@ class ExecutionPolicy:
     resolve outside the workspace. Both are text-level checks: any interpreter
     bypasses them (``python -c "shutil.rmtree(...)"``), and a symlink inside the
     workspace can still point outside. OS-level isolation has to come from the
-    executor backend (``--executor rust`` or a plugin), never from here.
+    executor backend (``--executor bwrap`` or a plugin), never from here.
     """
 
     allow_bash: bool = True
@@ -81,6 +97,8 @@ class ExecutionPolicy:
             )
         for pattern in self.deny_patterns:
             if re.search(pattern, command, flags=re.IGNORECASE):
+                if "(curl|wget" in pattern and _local_http_allowed(command):
+                    continue
                 return f"bash command rejected by policy: {pattern}"
         return ""
 
@@ -277,6 +295,7 @@ _WRITE_HINTS = re.compile(
 )
 _READ_ONLY_PROGRAM = re.compile(
     r"^\s*(?:sudo\s+)?(?:ls|cat|head|tail|wc|grep|rg|find|file|stat|du|pwd|echo|printf|"
+    r"curl\b(?!.*(?:-o\b|--output|-O\b|--upload-file))|"
     r"git\s+(?:status|diff|log|show|branch|rev-parse)|pytest|"
     r"python\d*\s+-m\s+(?:pytest|unittest))\b"
 )
@@ -418,7 +437,17 @@ def _looks_like_write(command: str) -> bool:
 
 
 def _bash_looks_read_only(command: str) -> bool:
-    return not _looks_like_write(command) and bool(_READ_ONLY_PROGRAM.match(command))
+    # Agents commonly prefix probes with an explicit ``cd <workspace> &&``.
+    # That is still a read-only probe; strip it before matching the program.
+    normalized = re.sub(r"^\s*cd\s+[^;&|\n]+\s*(?:&&|;)\s*", "", command)
+    if _looks_like_write(normalized):
+        return False
+    # A black-box oracle probe is an observation, even when it goes through an
+    # interpreter (``python3 -c "... urlopen(...)"``). It does not change the
+    # workspace, so it must not feed the "no file progress" guard.
+    if any(marker in normalized for marker in ("ORACLE_URL", "urlopen(", "urllib.request")):
+        return True
+    return bool(_READ_ONLY_PROGRAM.match(normalized))
 
 
 def check_command(policy: PathPolicy, command: str, *, write: bool) -> str:

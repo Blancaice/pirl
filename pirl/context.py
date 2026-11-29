@@ -3,11 +3,12 @@
 The canonical journal is never rewritten. Each request gets a derived *view*
 built in escalating stages:
 
-1. **Object externalization** — any single observation larger than
-   ``max_inline_chars`` is written to ``.pirl/objects/<sha256>.txt`` and replaced
-   by a head/tail preview plus a content-addressed reference, so it stays
-   recoverable by re-reading the object. The rendering depends only on the
-   message's own content, so it never changes on a later turn.
+1. **Object externalization** — any single observation larger than the
+   session's frozen ``maxInlineChars`` is written to ``.pirl/objects/<sha256>.txt``
+   and replaced by a head/tail preview plus a content-addressed reference, so it
+   stays recoverable by re-reading the object. The decision depends only on the
+   message's own content and the settings frozen in the session journal, never
+   on the message's position in the history, so it cannot change on a later turn.
 2. **Observation de-duplication (opt-in, off by default)** — collapsing a
    repeated read means rewriting an *older* message, which invalidates the
    provider's prompt cache from that offset onwards. It is available as
@@ -22,7 +23,9 @@ where the kept tail starts*, so the agent can persist the decision as a
 
 The stability contract: a message already sent in a previous request renders
 to the same bytes in every later request, unless a compaction replaces the
-whole span at once. That is what makes prompt caching effective.
+whole span at once. The settings that drive rendering are recorded once as a
+``projection`` entry, so a later run with different CLI flags cannot rewrite
+already-sent bytes. That is what makes prompt caching effective.
 """
 
 from __future__ import annotations
@@ -30,13 +33,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from .session import PROJECTION_SCHEMA, compaction_content
 from .plugins.compaction import (
     DEFAULT_KEEP_RECENT,
-    COMPACTED_PREFIX,
     CompactionPreparation,
     SummarizationError,
     append_file_lists,
@@ -71,13 +75,6 @@ class ContextView:
     compaction: Optional[CompactionRecord] = None
     summary_failures: int = 0
 
-    def __len__(self) -> int:
-        return len(self.messages)
-
-    def __iter__(self):
-        return iter(self.messages)
-
-
 class ContextManager:
     """Prepare bounded model context while retaining the full journal."""
 
@@ -93,6 +90,7 @@ class ContextManager:
         high_water_ratio: float = 0.8,
         max_summary_failures: int = 2,
         dedupe: bool = False,
+        on_offload: Callable[[str, str, int], None] | None = None,
     ) -> None:
         self.summarize = summarize
         self.budget = budget
@@ -109,16 +107,60 @@ class ContextManager:
         self.dedupe = bool(dedupe)
         self._summary_failures = 0
         self._previous_summary = ""
+        # Called once per newly stored blob: (hash, source, chars). The agent
+        # wires this to ``SessionManager.append_offload`` so the decision is a
+        # journal event, not a side effect that only lives in the file name.
+        self._on_offload = on_offload
 
     # -- public API ------------------------------------------------------
+
+    def set_offload_sink(self, sink: Callable[[str, str, int], None] | None) -> None:
+        """Attach (or replace) the journal callback for offload decisions."""
+        self._on_offload = sink
+
+    def projection_settings(self) -> Dict[str, Any]:
+        """The view settings that must be frozen into the session journal."""
+        return {
+            "schema": PROJECTION_SCHEMA,
+            "maxInlineChars": int(self.max_inline_chars),
+            "dedupe": bool(self.dedupe),
+            "keepRecent": int(self.keep_recent),
+            "keepRecentTokens": self.keep_recent_tokens,
+        }
+
+    def _settings(self, settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Merge the journal's frozen settings over the live config defaults."""
+        resolved: Dict[str, Any] = {
+            "maxInlineChars": self.max_inline_chars,
+            "dedupe": self.dedupe,
+            "keepRecent": self.keep_recent,
+            "keepRecentTokens": self.keep_recent_tokens,
+        }
+        if settings:
+            for key in resolved:
+                if key in settings and settings[key] is not None:
+                    resolved[key] = settings[key]
+        resolved["maxInlineChars"] = max(256, int(resolved["maxInlineChars"]))
+        resolved["dedupe"] = bool(resolved["dedupe"])
+        resolved["keepRecent"] = int(resolved["keepRecent"])
+        return resolved
 
     def prepare_view(
         self,
         messages: List[Dict[str, Any]],
         task: str,
+        *,
+        settings: Optional[Mapping[str, Any]] = None,
+        previous_summary: str = "",
     ) -> ContextView:
-        """Return a reduced copy plus the compaction decision, without mutating input."""
-        wire = self._reduce_observations(messages)
+        """Return a reduced copy plus the compaction decision, without mutating input.
+
+        ``previous_summary`` comes from the journal's latest compaction. Passing
+        it explicitly is what makes incremental summarisation survive a resume,
+        where a fresh ``ContextManager`` has no in-memory history.
+        """
+        resolved = self._settings(settings)
+        wire = self._reduce_observations(messages, resolved)
         if not self.budget:
             return ContextView(wire, None, self._summary_failures)
 
@@ -126,28 +168,38 @@ class ContextManager:
         if estimate_context_tokens(wire) <= high_water:
             return ContextView(wire, None, self._summary_failures)
 
-        return self._compact_or_fallback(wire, task)
+        return self._compact_or_fallback(wire, task, resolved, previous_summary)
 
     def prepare(self, messages: List[Dict[str, Any]], task: str) -> List[Dict[str, Any]]:
         """Compatibility wrapper: the message list for one request."""
         return self.prepare_view(messages, task).messages
 
-    def maybe_compact(self, messages: List[Dict[str, Any]], task: str) -> List[Dict[str, Any]]:
-        """Compatibility alias for older integrations."""
-        return self.prepare(messages, task)
-
-    def compact_now(self, messages: List[Dict[str, Any]], task: str) -> ContextView:
+    def compact_now(
+        self,
+        messages: List[Dict[str, Any]],
+        task: str,
+        *,
+        settings: Optional[Mapping[str, Any]] = None,
+        previous_summary: str = "",
+    ) -> ContextView:
         """Force a compaction attempt (overflow recovery), ignoring the high-water mark."""
-        wire = self._reduce_observations(messages)
-        return self._compact_or_fallback(wire, task)
+        resolved = self._settings(settings)
+        wire = self._reduce_observations(messages, resolved)
+        return self._compact_or_fallback(wire, task, resolved, previous_summary)
 
     # -- compaction ------------------------------------------------------
 
-    def _compact_or_fallback(self, wire: List[Dict[str, Any]], task: str) -> ContextView:
+    def _compact_or_fallback(
+        self,
+        wire: List[Dict[str, Any]],
+        task: str,
+        settings: Mapping[str, Any],
+        previous_summary: str = "",
+    ) -> ContextView:
         preparation = prepare_compaction(
             wire,
-            keep_recent=self.keep_recent,
-            keep_recent_tokens=self.keep_recent_tokens,
+            keep_recent=int(settings["keepRecent"]),
+            keep_recent_tokens=settings["keepRecentTokens"],
         )
         if preparation is None:
             return ContextView(wire, None, self._summary_failures)
@@ -155,11 +207,12 @@ class ContextManager:
         if self._summary_failures >= self.max_summary_failures:
             return self._bounded_fallback(wire, preparation)
 
+        previous = previous_summary or self._previous_summary
         prompt = build_summary_prompt(
             render_messages(preparation.messages_to_summarize),
-            self._previous_summary,
+            previous,
         )
-        previous_summary_used = bool(self._previous_summary)
+        previous_summary_used = bool(previous)
         try:
             summary = str(self.summarize(prompt)).strip()
             if not summary:
@@ -174,10 +227,7 @@ class ContextManager:
         summary = append_file_lists(summary, read_files, modified_files)
         note = {
             "role": "user",
-            "content": (
-                f"{COMPACTED_PREFIX} earlier progress "
-                f"(kept tail follows):\n{summary}"
-            ),
+            "content": compaction_content(summary, "summary"),
         }
         kept = wire[preparation.first_kept_index:]
         self._previous_summary = summary
@@ -210,7 +260,7 @@ class ContextManager:
         boundary = max(1, min(boundary, len(wire) - 1))
         while boundary > 1 and wire[boundary].get("role") == "tool":
             boundary -= 1
-        note = {"role": "user", "content": FALLBACK_NOTE}
+        note = {"role": "user", "content": compaction_content(FALLBACK_NOTE, "fallback")}
         return ContextView(
             [wire[0], note, *wire[boundary:]],
             CompactionRecord(
@@ -225,7 +275,14 @@ class ContextManager:
 
     # -- stage 1 + 2: de-duplication and externalization ------------------
 
-    def _reduce_observations(self, messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _reduce_observations(
+        self,
+        messages: Sequence[Dict[str, Any]],
+        settings: Optional[Mapping[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        resolved = self._settings(settings)
+        max_inline = int(resolved["maxInlineChars"])
+        dedupe = bool(resolved["dedupe"])
         wire = copy.deepcopy(list(messages))
         calls: Dict[str, tuple[str, Dict[str, Any], int]] = {}
         observations: List[tuple[int, str, Dict[str, Any], str, str]] = []
@@ -266,31 +323,32 @@ class ContextManager:
             if name == "read_file":
                 path = str(args.get("path", ""))
                 duplicate = (
-                    self.dedupe
+                    dedupe
                     and newest_file_version[(path, self._digest(payload))] != index
                 )
                 if duplicate:
-                    object_hash = self._store(payload)
+                    object_hash = self._store(payload, "read_file")
                     wire[index]["content"] = self._reference(
                         "read_file", object_hash, len(payload), path=path,
                         note="unchanged duplicate; newest observation retained",
                     )
-                elif len(payload) > self.max_inline_chars:
-                    object_hash = self._store(payload)
+                elif len(payload) > max_inline:
+                    object_hash = self._store(payload, "read_file")
                     wire[index]["content"] = self._preview_reference(
-                        "read_file", payload, object_hash, path=path
+                        "read_file", payload, object_hash, max_inline, path=path
                     )
-            elif self.dedupe and newest_generic[digest] != index:
-                object_hash = self._store(raw)
+            elif dedupe and newest_generic[digest] != index:
+                object_hash = self._store(raw, name or "tool")
                 wire[index]["content"] = self._reference(
                     name or "tool", object_hash, len(raw),
                     note="duplicate tool result; newest occurrence retained",
                 )
-            elif len(raw) > self.max_inline_chars:
-                object_hash = self._store(raw)
-                wire[index]["content"] = self._preview_reference(name or "tool", raw, object_hash)
+            elif len(raw) > max_inline:
+                object_hash = self._store(raw, name or "tool")
+                wire[index]["content"] = self._preview_reference(
+                    name or "tool", raw, object_hash, max_inline
+                )
 
-        recent_start = max(0, len(wire) - self.keep_recent)
         for call_id, (name, args, assistant_index) in calls.items():
             if name not in {"write_file", "apply_patch", "edit_file"}:
                 continue
@@ -304,9 +362,12 @@ class ContextManager:
             body = str(args[body_key])
             if body.startswith(COMPRESSED_PREFIX) or body.startswith("[COMPRESSED object="):
                 continue
-            if assistant_index >= recent_start and len(body) <= self.max_inline_chars:
+            # The decision depends on the body only. Using distance from the
+            # tail here would silently rewrite a message once it aged out of the
+            # "recent" window, invalidating bytes already sent.
+            if len(body) <= max_inline:
                 continue
-            object_hash = self._store(body)
+            object_hash = self._store(body, "write_body")
             compact_args = dict(args)
             compact_args[body_key] = f"[COMPRESSED object=sha256:{object_hash} chars={len(body)}]"
             fn["arguments"] = json.dumps(compact_args, ensure_ascii=False)
@@ -314,13 +375,19 @@ class ContextManager:
 
     # -- helpers ---------------------------------------------------------
 
-    def _store(self, text: str) -> str:
+    def _store(self, text: str, source: str = "") -> str:
         digest = self._digest(text)
         if self.object_dir is not None:
             self.object_dir.mkdir(parents=True, exist_ok=True)
             path = self.object_dir / f"{digest}.txt"
             if not path.exists():
-                path.write_text(text, encoding="utf-8")
+                # Atomic: a crash must not leave a readable half-blob under a
+                # complete content hash.
+                temporary = path.with_name(path.name + ".tmp")
+                temporary.write_text(text, encoding="utf-8")
+                os.replace(temporary, path)
+                if self._on_offload is not None:
+                    self._on_offload(digest, source, len(text))
         return digest
 
     @staticmethod
@@ -341,8 +408,10 @@ class ContextManager:
     def _find_call(message: Dict[str, Any], call_id: str) -> Dict[str, Any] | None:
         return next((call for call in message.get("tool_calls") or [] if str(call.get("id", "")) == call_id), None)
 
-    def _preview_reference(self, source: str, text: str, digest: str, *, path: str = "") -> str:
-        half = self.max_inline_chars // 2
+    def _preview_reference(
+        self, source: str, text: str, digest: str, max_inline: int, *, path: str = ""
+    ) -> str:
+        half = max_inline // 2
         preview = text[:half] + "\n...[COMPRESSED]...\n" + text[-half:]
         return self._reference(source, digest, len(text), path=path, preview=preview)
 

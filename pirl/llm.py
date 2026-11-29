@@ -57,18 +57,54 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Usage:
-    """Token accounting for one response (disjoint input/output totals)."""
+    """Token accounting for one response (disjoint input/output totals).
+
+    ``cache_hit_tokens`` / ``cache_miss_tokens`` come from provider usage
+    fields when present (DeepSeek: ``prompt_cache_hit_tokens``; OpenAI-style:
+    ``prompt_tokens_details.cached_tokens``). Providers that do not report
+    caching leave both at zero.
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cache_hit_tokens: int = 0
+    cache_miss_tokens: int = 0
+
+    @property
+    def cache_hit_rate(self) -> float:
+        observed = self.cache_hit_tokens + self.cache_miss_tokens
+        return self.cache_hit_tokens / observed if observed else 0.0
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(
-            self.prompt_tokens + other.prompt_tokens,
-            self.completion_tokens + other.completion_tokens,
-            self.total_tokens + other.total_tokens,
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+            cache_hit_tokens=self.cache_hit_tokens + other.cache_hit_tokens,
+            cache_miss_tokens=self.cache_miss_tokens + other.cache_miss_tokens,
         )
+
+
+def _usage_from_payload(raw: dict) -> Usage:
+    """Normalise provider usage payloads, including cache-hit counters."""
+    prompt = int(raw.get("prompt_tokens") or 0)
+    completion = int(raw.get("completion_tokens") or 0)
+    total = int(raw.get("total_tokens") or 0) or (prompt + completion)
+
+    hit = raw.get("prompt_cache_hit_tokens")
+    miss = raw.get("prompt_cache_miss_tokens")
+    if hit is None:
+        details = raw.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            hit = details.get("cached_tokens")
+    if hit is None:
+        hit = raw.get("cache_read_input_tokens")  # Anthropic-style
+    hit = int(hit or 0)
+    if miss is None:
+        miss = max(0, prompt - hit) if hit else 0
+    miss = int(miss or 0)
+    return Usage(prompt, completion, total, hit, miss)
 
 
 @dataclass(frozen=True)
@@ -112,11 +148,21 @@ class ChatClient:
         api_key: str,
         model: str,
         timeout: Optional[float] = None,
+        temperature: float = 0.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
+        self.temperature = float(temperature)
+
+    def request_params(self) -> Dict[str, Any]:
+        """The sampling parameters this client actually sends.
+
+        Recorded in the journal so a request can be reconstructed, not just
+        proven "the same as before".
+        """
+        return {"temperature": self.temperature}
 
     def complete(
         self,
@@ -181,7 +227,7 @@ class ChatClient:
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": list(messages),
-            "temperature": 0.0,
+            "temperature": self.temperature,
         }
         if tools:
             payload["tools"] = [_tool_spec_to_payload(t) for t in tools]
@@ -292,11 +338,7 @@ def _consume_stream(
             continue
 
         if isinstance(chunk.get("usage"), dict):
-            usage = Usage(
-                prompt_tokens=int(chunk["usage"].get("prompt_tokens") or 0),
-                completion_tokens=int(chunk["usage"].get("completion_tokens") or 0),
-                total_tokens=int(chunk["usage"].get("total_tokens") or 0),
-            )
+            usage = _usage_from_payload(chunk["usage"])
 
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
@@ -370,11 +412,7 @@ def _parse_completion(raw: str) -> Completion:
         reasoning = str(reasoning)
 
     usage_raw = data.get("usage") or {}
-    usage = Usage(
-        prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
-        completion_tokens=int(usage_raw.get("completion_tokens") or 0),
-        total_tokens=int(usage_raw.get("total_tokens") or 0),
-    )
+    usage = _usage_from_payload(usage_raw)
 
     stop_reason = str(data.get("choices", [{}])[0].get("finish_reason") or "")
 

@@ -18,7 +18,7 @@ treats it as material to summarize rather than a conversation to continue.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 COMPACTED_PREFIX = "[COMPACTED]"
@@ -119,26 +119,6 @@ class SummarizationError(Exception):
 def estimate_tokens(text: str) -> int:
     """Rough token estimate (chars // 4), same heuristic pi uses."""
     return max(1, len(str(text)) // 4)
-
-
-def _content_chars(content: Any) -> int:
-    if content is None:
-        return 0
-    if isinstance(content, str):
-        return len(content)
-    total = 0
-    for block in content:
-        if isinstance(block, Mapping):
-            kind = block.get("type")
-            if kind == "text":
-                total += len(str(block.get("text", "")))
-            elif kind == "image":
-                total += 4800  # coarse per-image estimate
-            else:
-                total += len(json.dumps(block, ensure_ascii=False))
-        else:
-            total += len(str(block))
-    return total
 
 
 def _message_text(message: Mapping[str, Any]) -> str:

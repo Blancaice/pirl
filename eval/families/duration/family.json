@@ -1,0 +1,62 @@
+{
+  "name": "duration",
+  "skill_name": "parse-duration",
+  "description": "Parse compact durations like 1h30m/90m/45s into seconds. Use for timeouts, retries, windows.",
+  "seed": {
+    "fixture": "seed",
+    "prompt": "运行测试，修复 duration.py 里的 parse_duration；不要修改测试文件。",
+    "verify": "{python} -m pytest -q -p no:cacheprovider"
+  },
+  "heldout": [
+    {
+      "id": "timeout",
+      "fixture": "heldout/timeout",
+      "module": "timeout_spec",
+      "function": "parse_timeout",
+      "check": "checks/timeout_test.py",
+      "prompt": "在 timeout_spec.py 中实现 parse_timeout(text)，保持项目已有的 duration 解析规范。不要创建测试文件。"
+    },
+    {
+      "id": "retry",
+      "fixture": "heldout/retry",
+      "module": "retry_delay",
+      "function": "parse_delay",
+      "check": "checks/retry_test.py",
+      "prompt": "在 retry_delay.py 中实现 parse_delay(text)，保持项目已有的 duration 解析规范。不要创建测试文件。"
+    },
+    {
+      "id": "cooldown",
+      "fixture": "heldout/cooldown",
+      "module": "cooldown_spec",
+      "function": "parse_cooldown",
+      "prompt": "在 cooldown_spec.py 中实现 parse_cooldown(text)：把紧凑时长（如 2h、90m、1h30m）解析为秒，非法输入抛 ValueError。不要创建测试文件。",
+      "check": "checks/cooldown_test.py"
+    },
+    {
+      "id": "interval",
+      "fixture": "heldout/interval",
+      "module": "interval_spec",
+      "function": "parse_interval",
+      "prompt": "在 interval_spec.py 中实现 parse_interval(text)：解析紧凑时长并返回秒，必须大于 0，否则抛 ValueError。不要创建测试文件。",
+      "check": "checks/interval_test.py"
+    },
+    {
+      "id": "budget",
+      "fixture": "heldout/budget",
+      "module": "budget_spec",
+      "function": "budget_seconds",
+      "prompt": "在 budget_spec.py 中实现 budget_seconds(parts)：把多个紧凑时长字符串求和返回秒，空列表返回 0，非法输入抛 ValueError。不要创建测试文件。",
+      "check": "checks/budget_test.py"
+    }
+  ],
+  "bank": "bank.jsonl",
+  "hidden": "hidden.jsonl",
+  "control": {
+    "id": "wordcount",
+    "fixture": "../control",
+    "module": "wordcount",
+    "function": "count_words",
+    "check": "../checks/control_test.py",
+    "prompt": "在 wordcount.py 中实现 count_words(text)：返回按空白分隔的单词数；空字符串返回 0。不要创建测试文件。"
+  }
+}

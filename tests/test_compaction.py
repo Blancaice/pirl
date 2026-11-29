@@ -230,10 +230,11 @@ def test_identical_command_output_can_be_deduped_explicitly(tmp_path):
     assert wire[5]["content"] == "4 passed"
 
 
-def test_context_archives_old_write_body(tmp_path):
+def test_context_archives_large_write_body(tmp_path):
+    body = "valuable body " * 400  # > max_inline_chars (4000)
     messages = [_msg("system", "s"), _msg("user", "task")]
     messages += _tool_exchange(
-        "c1", "write_file", {"path": "a.py", "content": "valuable body"}, "ok"
+        "c1", "write_file", {"path": "a.py", "content": body}, "ok"
     )
     messages += [_msg("assistant", "later"), _msg("user", "continue")]
 
@@ -243,7 +244,27 @@ def test_context_archives_old_write_body(tmp_path):
     args = json.loads(wire[2]["tool_calls"][0]["function"]["arguments"])
 
     assert args["content"].startswith("[COMPRESSED object=sha256:")
-    assert any(path.read_text() == "valuable body" for path in tmp_path.glob("*.txt"))
+    assert any(path.read_text() == body for path in tmp_path.glob("*.txt"))
+
+
+def test_write_body_rendering_does_not_depend_on_position(tmp_path):
+    body = "small but old"
+    base = [_msg("system", "s"), _msg("user", "task")]
+    base += _tool_exchange(
+        "c1", "write_file", {"path": "a.py", "content": body}, "ok"
+    )
+    manager = ContextManager(
+        lambda _: "unused", None, keep_recent=2, object_dir=tmp_path
+    )
+    early = manager.prepare(base, "task")
+
+    # Push the same assistant message far into the past. Its bytes must not
+    # change just because it is no longer inside the "recent" window.
+    aged = base + [_msg("assistant", f"step {i}") for i in range(10)]
+    late = manager.prepare(aged, "task")
+
+    assert early[2] == late[2]
+    assert json.loads(late[2]["tool_calls"][0]["function"]["arguments"])["content"] == body
 
 
 def test_context_summary_failure_uses_bounded_fallback_and_circuit_breaker():

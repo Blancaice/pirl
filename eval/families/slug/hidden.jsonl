@@ -1,0 +1,4 @@
+{"input": "One Two Three", "expected": "one-two-three"}
+{"input": "A_B", "expected": "a-b"}
+{"input": "  Trim  ", "expected": "trim"}
+{"input": "a---b", "expected": "a-b"}

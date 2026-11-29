@@ -1,0 +1,62 @@
+{
+  "name": "money",
+  "skill_name": "money-cents",
+  "description": "Convert decimal money amounts to integer cents with half-up rounding. Use for invoices, refunds, totals.",
+  "seed": {
+    "fixture": "seed",
+    "prompt": "运行测试，修复 money.py 里的 to_cents；不要修改测试文件。",
+    "verify": "{python} -m pytest -q -p no:cacheprovider"
+  },
+  "heldout": [
+    {
+      "id": "invoice",
+      "fixture": "heldout/invoice",
+      "module": "invoice",
+      "function": "invoice_cents",
+      "check": "checks/invoice_test.py",
+      "prompt": "在 invoice.py 中实现 invoice_cents(amounts)，保持项目已有的金额转换规范。不要创建测试文件。"
+    },
+    {
+      "id": "refund",
+      "fixture": "heldout/refund",
+      "module": "refund",
+      "function": "refund_cents",
+      "check": "checks/refund_test.py",
+      "prompt": "在 refund.py 中实现 refund_cents(amount)，保持项目已有的金额转换规范。不要创建测试文件。"
+    },
+    {
+      "id": "tax",
+      "fixture": "heldout/tax",
+      "module": "tax",
+      "function": "tax_cents",
+      "prompt": "在 tax.py 中实现 tax_cents(amount, rate)：按项目已有的金额取整规范计算税费（分），amount 为主单位、rate 为百分数。不要创建测试文件。",
+      "check": "checks/tax_test.py"
+    },
+    {
+      "id": "split",
+      "fixture": "heldout/split",
+      "module": "split",
+      "function": "split_cents",
+      "prompt": "在 split.py 中实现 split_cents(total_cents, parts)：把整数分平均分成 parts 份，余数依次分给靠前的份，总和必须等于 total_cents。不要创建测试文件。",
+      "check": "checks/split_test.py"
+    },
+    {
+      "id": "discount",
+      "fixture": "heldout/discount",
+      "module": "discount",
+      "function": "discount_cents",
+      "prompt": "在 discount.py 中实现 discount_cents(amount, percent)：按项目已有的金额取整规范计算折后金额（分）。不要创建测试文件。",
+      "check": "checks/discount_test.py"
+    }
+  ],
+  "bank": "bank.jsonl",
+  "hidden": "hidden.jsonl",
+  "control": {
+    "id": "wordcount",
+    "fixture": "../control",
+    "module": "wordcount",
+    "function": "count_words",
+    "check": "../checks/control_test.py",
+    "prompt": "在 wordcount.py 中实现 count_words(text)：返回按空白分隔的单词数；空字符串返回 0。不要创建测试文件。"
+  }
+}

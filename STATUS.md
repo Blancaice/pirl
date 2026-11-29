@@ -16,7 +16,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 ## 已确立的设计原则(来自参考,贯穿代码)
 
 1. **静态前缀 + 追加**:system prompt 是有序 section(persona/rules/memory/skills),新内容**追加**、从不改写 persona(字节稳定,对 KV cache 友好)。
-2. **journal 只追加,视图每次派生**:`.pirl/sessions/*.jsonl` 是唯一事实来源(`id`/`parentId` entry 树);compaction 只是在末尾追加一条带 `firstKeptEntryId` 的 entry,原始 entry 永不删除,模型输入由 `projection()` 重建。不确定性只允许出现在摘要文本一个点上。
+2. **journal 只追加,视图每次派生**:`.pirl/sessions/*.jsonl` 是唯一事实来源(`id`/`parentId` 线性链);compaction 只是在末尾追加一条带 `firstKeptEntryId` 的 entry,原始 entry 永不删除,模型输入由 `projection()` 重建。回退用文件 fork(`fork_session`),不移动写游标。渲染参数冻结在 `projection` entry 里,header `version` 会校验并确定性迁移,摘要链从 journal 续接;不确定性只允许出现在摘要文本一个点上。
 3. **确定性走代码**:能用代码强制的约束(路径隔离、验证、回退)不写成 prompt——"约束 > 指导"。
 4. **失败路径必须显式**:`stop_reason=length` 的摘要不落盘;overflow 只允许一次 compact-and-retry;压缩失败保留 journal 原样并带原因终止。
 3. **模型能提出完成,但不能批准完成**:`finish(success=true)` 由框架跑验证命令 gate,失败驳回 + 结构化错误喂回。
@@ -39,7 +39,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 | `a75899c` | compaction(阈值触发蒸馏旧 tool results) |
 | `2fcb1a9` | 运行时 harness 抽取 + Agent 内核协议化(Protocols)+ rust-exec 沙箱 + 安全默认(bash 默认关/ExecutionPolicy/脱敏/adopt_skill 归因/checkpoint/并行工具) |
 
-## 本轮修复(未提交,374 个用例)
+## 本轮修复(未提交,454 个用例)
 
 - **执行层收敛到单一 bash**:`exec` 从工具表下线(仍保留内部 dispatch),`bash` 可并发、可传 `timeout_seconds`;`--allow-bash` 变成兼容用的 no-op,新增 `--no-bash`。选中 `rust`/`none` 后端时 `bash` 走执行器 argv 通道。
 - **路径边界按 resolved path 判定**:删掉 `/etc|/home|...` 前缀正则,改为命令里绝对路径 `resolve()` 后与工作区比较,工作区自己的路径不再被误杀;补 `~`、`$HOME`、`..` 三类逃逸模式。
@@ -61,7 +61,14 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 - **A 部分(诚实性)**:删掉 `[execution] backend=... approval=...` 横幅——它宣称的审批对宿主 bash 并不生效;`--approval` 的帮助文本、README 与 `ExecutionPolicy` docstring 统一写成"只管后端托管执行"和"词法护栏,不是沙箱"。
 - **循环守卫与 `--max-steps` 解耦**:重复调用、无新证据(只读轮)、无文件进展都会先提示再终止;read-only 轮不再被当成"没有停滞"。
 - 断言更新:新增 exec 不下发、bash 并发、工作区绝对路径放行、`.pirl` 不可读、只读重复收尾、step cap 不禁用守卫 6 组用例。
-- **自生成 skill 验证闭环重做(防自我欺骗)**:新增 `skill_audit.py`(执行前静态审计 + SHA-256 digest)与 `skill_eval.py`(评测方用例库、`origin=generator` 拒绝、≥5 条最小样本、与生成样例输入重叠即拒、旧版本回归);`proposal.verify` 先审计再跑脚本并清空凭据环境变量;`lifecycle` 增加 `versions/` 快照、`digest` pin、激活时 integrity 校验、`rollback`、`failed/` 留存被拒提案;CLI 新增 `audit` / `cases ls|add` / `versions` / `rollback` 与 `verify --independent`;`pirl run` 的自生成闭环默认接 `SkillEvaluator`。
+- **自生成 skill 验证闭环重做(防自我欺骗)**:新增 `skill_audit.py`(执行前静态审计 + SHA-256 digest)与 `skill_eval.py`(评测方用例库、`origin=generator` 拒绝、重叠用例剔除后仍需 ≥5 条独立样本、旧版本回归);`proposal.verify` 先审计再跑脚本并清空凭据环境变量;`lifecycle` 增加 `versions/` 快照、`digest` pin、激活时 integrity 校验、`rollback`、`failed/` 留存被拒提案;CLI 新增 `audit` / `cases ls|add` / `versions` / `rollback` 与 `verify --independent`;`pirl run` 的自生成闭环默认接 `SkillEvaluator`。
+- **Agent harness 自检套件(零 token)**:新增 `eval/selfcheck.py`,用脚本化模型验证 finish 验证门(假成功必须被驳回)、循环守卫 vs 步数上限、路径/`.pirl`/shell 隔离、取消、runtime 预算、provider 429 重试、测试与 pytest hook 篡改检测、压缩落 journal、session resume、git restore;`tests/test_selfcheck.py` 把它纳入 pytest。期间发现并修复 `git_safety` 的脏补丁被 `strip()` 掉尾部换行导致多行 `git apply` 报 `corrupt patch` 的真实 bug。
+- **自进化 skill 门禁评测(零 token)**:新增 `eval/skillevolve.py`,用 14 个带标签提案驱动真实 `SelfGenLoop/SkillEvaluator/SkillStore`,断言 good 进 candidate 且在 hidden 用例上泛化、overfit/wrong/危险/缺库/伪 origin/样本不足/重叠/回归全部被拒、篡改候选拒绝激活、rollback 回 v1;输出 `false_accept`/`good_rejected`/`hidden` 指标,并纳入 pytest。真实迁移实验落到 `eval/skillevolve_transfer.py`:内置 `slug`/`duration`/`money` 三族,每族 1 seed + 2 held-out + 共享 control;held-out 测试只在跑完后注入,gate bank(8 条)与 post-gate hidden bank(4 条)分离;模拟人工 activate 后对比 `transfer_gain`/`efficiency_gain`/`negative_transfer`/`adoption_rate`。- **hard 任务集(6 题)+ 成本/缓存指标**:新增 `eval/tasks-hard.jsonl`(多文件/多规则/跨模块重构,每题 3~5 文件)与 `eval/validate_hard.py`(参考修复前后双向校验);驱动新增 `cache_hit_tokens/cache_miss_tokens/cache_hit_rate/cost_usd` 记录,支持按 USD/1k 的输入/输出/缓存命中单价计算每 trial 成本,summary 增加 `cache_hit_rate/total_cost_usd/mean_cost_usd`。实测 6/6 resolved,均值 8.2 步、cache 71%、约 $0.016。
+- **vague 任务集(3)+ hidden checks**:新增 `eval/tasks-vague.jsonl` 与 `eval/checks/`(vague-pricing/config/cache),工作区无目标测试、prompt 只给症状、规则藏在仓库 README/docstring;`run_eval` 增加 `checks` 字段,trial 结束后注入隐藏 pytest 并纳入 resolved(同时用于 `--validate`)。实测 3/3 resolved(均值 8 步、cache 64%、约 $0.009):模型都会先读 README——"有界模糊+可发现文档"仍不够难。
+- **oracle 黑盒版 vague**:把规则从 README 挪到 trial 内启动的本地 HTTP oracle(`eval/oracles.py`,地址 `$ORACLE_URL`),工作区无规则/源码;`GET /` 只给接口 schema;仅放行 localhost curl,curl/urllib 探测按只读处理;支持 `--no-progress-limit` 与 task 级 `agent_args`;修复 oracle `capacity=0` 崩溃。实测暴露"无文件进展"守卫与探索型任务的冲突(pricing 在探测后、改文件前被终止;config 通过),因此 oracle 分数暂不作为能力结论,下一步把探测做成显式只读证据/工具。
+- 另把 `SkillEvaluator` 的重叠语义改为"重叠用例不计入独立样本,剩余不足 5 条才拒绝",避免隐藏 bank 与生成样例偶然撞车导致误杀。
+
+- **SWE-bench Verified 10 题**:官方 Docker harness 跑通,报告 `completed=10, resolved=7, unresolved=3, empty_patch=0, error/infra=0`;未解决为 `requests-1921`、`requests-2317`、`requests-5414`(5414 被标 `ambiguous_failure: missing_module`,更像环境/依赖问题)。10 题是从小 repo 里挑的子集,不能当完整 Verified 能力结论;但说明 patch 生成→官方评分的闭环可用。`eval/swebench.py` 支持 `--executor` / `--allow-unsafe-execution` / `--no-progress-limit` 透传。
 
 ## 需要做的(按优先级)
 
@@ -72,7 +79,7 @@ pirl 是一个本地 coding agent,核心是**可自生成的 skill 系统**:
 ### 中
 
 - [ ] **专门 agent(preset/subagent)** —— "大方向二":preset = 模型 + 提示 + 工具子集 + skill 子集,派生子 agent(参考 pi 的 `examples/extensions/subagent/`)。
-- [x] **bash 沙箱** —— 已由 `rust-exec/` crate 提供(argv-only + workspace guard + rlimit + 网络隔离 + 超时进程组清理);宿主需 `cargo build` 并设 `PIRL_EXECUTOR` 才启用。ExecutionPolicy 是软约束,不是 OS 级隔离。
+- [x] **bash 沙箱** —— 当前 Python 侧沙箱后端是 `bwrap`(`pirl/sandbox.py`,fail-closed)。Rust 执行器适配与 `rust-exec/` crate 已移除；ExecutionPolicy 是软约束,不是 OS 级隔离。
 - [ ] **run 内 compaction 五层补齐** —— 已有第 1 层(工具结果截断)和第 4 层(归档摘要);第 2 层(噪声删除)、第 5 层(全量 LLM 压缩 + 失败熔断)未做。
 
 ### 低
@@ -101,6 +108,5 @@ restore <run_id> [--cwd]        # git 回退
 
 ```
 PIRL_BASE_URL  PIRL_API_KEY  PIRL_MODEL
-PIRL_EXECUTOR=/path/to/pirl-exec   # 可选:启用 Rust 沙箱
 PIRL_SKILL_MIN_CASES=5             # 晋升所需的最少独立用例数
 ```

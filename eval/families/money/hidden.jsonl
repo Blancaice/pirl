@@ -1,0 +1,4 @@
+{"input": "9.995", "expected": "1000"}
+{"input": "0.004", "expected": "0"}
+{"input": "1.005", "expected": "101"}
+{"input": "100", "expected": "10000"}

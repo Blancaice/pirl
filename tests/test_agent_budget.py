@@ -193,3 +193,33 @@ def test_nudge_is_consumed_so_later_progress_is_not_aborted(tmp_path):
     result = agent.run("x")
     assert result.outcome == "success"
     assert result.answer == "done"
+
+
+def test_guard_close_consults_the_verifier(tmp_path):
+    """A guard-terminated failure must be verifier-backed, not silently 'verified'."""
+    calls = [
+        Completion(
+            "",
+            [ToolCall("bash", json.dumps({"command": f"printf {index}"}), f"c{index}")],
+        )
+        for index in range(6)
+    ]
+    seen = []
+
+    def verifier(command):
+        seen.append(command)
+        return False, "still broken"
+
+    agent = Agent(
+        Client(calls),
+        tools=ToolRegistry(tmp_path, builtin_tools()),
+        verify_command="pytest",
+        verifier=verifier,
+        no_progress_limit=1,
+    )
+    result = agent.run("x")
+
+    assert result.message == "no new evidence"
+    assert seen == ["pytest"], "the guard closed without asking the verifier"
+    assert result.verification_failed is True
+    assert result.verified is False

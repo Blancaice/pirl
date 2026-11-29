@@ -2,15 +2,12 @@
 
 Ties the pieces together::
 
-    def on_run_end(trace, outcome):
-        if should_propose(trace, outcome):
-            p = generate_skill(trace)          # model call -> SKILL.md + tests/
-            if verify(p):                      # self-authored smoke tests
-                if audit(p) and evaluate(p):   # safety + independent cases
-                    move_to(p, "candidate/")
-                    notify(f"新候选 skill「{p.name}」,待审核")
-            else:
-                log(f"skill {p.name} 验证失败,丢弃")
+    def on_run_end(trace, outcome, proposal):
+        if proposal:
+            if verify(proposal):                # self-authored smoke tests
+                if audit(proposal) and evaluate(proposal):  # safety + independent cases
+                    move_to(proposal, "candidate/")
+                    notify(f"新候选 skill「{proposal.name}」,待审核")
 
 ``generate_skill`` is a model call we cannot perform ourselves, so it is injected
 as a ``SkillGenerator`` callable (or a ready-made :class:`Proposal` is passed in).
@@ -33,7 +30,6 @@ from ..lifecycle import SkillRecord, SkillStore
 from ..proposal import (
     Proposal,
     VerificationResult,
-    should_propose,
     verify,
 )
 from ..skill_audit import AuditReport, audit_skill
@@ -66,14 +62,14 @@ class SelfGenLoop:
         store: SkillStore,
         *,
         generator: Optional[SkillGenerator] = None,
-        n_repeat: int = 3,
         independent_verifier: Optional[IndependentVerifier] = None,
         evaluator: Optional[SkillEvaluator] = None,
         require_independent_verification: bool = False,
     ) -> None:
         self.store = store
+        # Kept as a compatibility parameter for callers that construct the
+        # loop directly; generation is now owned by SkillLearningPlugin.
         self.generator = generator
-        self.n_repeat = n_repeat
         self.independent_verifier = independent_verifier
         self.evaluator = evaluator
         self.require_independent_verification = require_independent_verification
@@ -118,26 +114,15 @@ class SelfGenLoop:
         *,
         proposal: Optional[Proposal] = None,
         generator: Optional[SkillGenerator] = None,
-        user_requested: bool = False,
     ) -> LoopResult:
-        """Called at the end of a run. Proposes and verifies a skill if warranted."""
-        if proposal is None and not should_propose(
-            trace, outcome, user_requested=user_requested, n=self.n_repeat
-        ):
-            return LoopResult(False, "skipped", message="no trigger fired")
+        """Verify a proposal after the learning plugin has triggered generation.
 
+        Trigger selection belongs exclusively to ``SkillLearningPlugin``. This
+        loop is the proposal verification/audit/evaluation pipeline and never
+        generates a proposal on its own.
+        """
         if proposal is None:
-            gen = generator or self.generator
-            if gen is None:
-                return LoopResult(
-                    True, "error", message="trigger fired but no proposal/generator given"
-                )
-            try:
-                proposal = gen(trace, outcome)
-            except Exception as exc:  # noqa: BLE001 - model output is untrusted
-                return LoopResult(
-                    True, "error", message=f"generator raised: {exc}"
-                )
+            return LoopResult(False, "skipped", message="no proposal supplied")
 
         if not isinstance(proposal, Proposal):
             return LoopResult(

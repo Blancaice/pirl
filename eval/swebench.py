@@ -69,6 +69,9 @@ def run_instance(
     workdir: Path,
     max_steps: int,
     timeout: float,
+    executor: str = "auto",
+    allow_unsafe_execution: bool = False,
+    no_progress_limit: Optional[int] = None,
 ) -> Dict[str, str]:
     instance_id = str(row["instance_id"])
     slot = workdir / instance_id
@@ -105,7 +108,15 @@ def run_instance(
             "--no-stream",
             "--approval",
             "auto",
-        ],
+            "--executor",
+            executor,
+        ]
+        + (["--allow-unsafe-execution"] if allow_unsafe_execution else [])
+        + (
+            ["--no-progress-limit", str(no_progress_limit)]
+            if no_progress_limit is not None
+            else []
+        ),
         cwd=str(PIRL_ROOT),
         timeout=timeout,
     )
@@ -130,6 +141,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-steps", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=1800.0)
     parser.add_argument("--model-name", default="pirl")
+    parser.add_argument("--executor", default="auto", help="pass through to pirl run --executor")
+    parser.add_argument(
+        "--allow-unsafe-execution",
+        action="store_true",
+        help="pass through to pirl: allow auto to fall back to direct",
+    )
+    parser.add_argument(
+        "--no-progress-limit",
+        type=int,
+        default=None,
+        help="pass through to pirl run: allow more no-progress turns",
+    )
     args = parser.parse_args(argv)
 
     rows = load_instances(jsonl=args.jsonl, dataset=args.dataset, split=args.split)
@@ -156,6 +179,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     workdir=workdir,
                     max_steps=args.max_steps,
                     timeout=args.timeout,
+                    executor=args.executor,
+                    allow_unsafe_execution=args.allow_unsafe_execution,
+                    no_progress_limit=args.no_progress_limit,
                 )
             except subprocess.TimeoutExpired:
                 print(f"{instance_id}: timeout, empty patch", file=sys.stderr)

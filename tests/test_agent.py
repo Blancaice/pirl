@@ -35,7 +35,9 @@ def test_run_success(tmp_path):
     result = agent.run("list the files")
     assert result.outcome == "success"
     assert result.answer == "done!"
-    assert result.trace == [TraceCall("list_files", '{"path": "."}')]
+    assert [(call.name, call.args) for call in result.trace] == [
+        ("list_files", '{"path": "."}')
+    ]
 
 
 def test_run_max_steps_is_failure(tmp_path):

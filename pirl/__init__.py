@@ -14,7 +14,7 @@ Public API::
 
     from pirl import (
         load_skills, format_skills_for_prompt, expand_skill_command,   # Part A
-        SkillStore, SelfGenLoop, Proposal, should_propose, verify,     # Part B
+        SkillStore, SelfGenLoop, Proposal, verify,     # Part B
     )
 """
 
@@ -42,8 +42,7 @@ from .proposal import (
     CaseSpec,
     ToolCall,
     VerificationResult,
-    repeated_tool_pattern,
-    should_propose,
+    repeated_operation_pattern,
     verify,
 )
 from .plugins.self_generation import LoopResult, SelfGenLoop
@@ -125,17 +124,19 @@ from .plugins.compaction import (
 from .env import load_dotenv
 from .context import CompactionRecord, ContextManager, ContextView
 from .session import (
+    LoadReport,
     ProjectedEntry,
     SessionError,
     SessionManager,
     SessionStore,
     default_session_path,
+    fork_session,
     latest_session_path,
 )
+from .objects import collect_garbage, referenced_hashes
 from .verification import CommandVerifier
 from .checkpoint import CheckpointStore
 from .plugins.hooks import SelfGenerationHook, SkillUsageHook
-from .rust_exec import RustExecutor, executor_from_env
 from . import ui
 
 __all__ = [
@@ -166,8 +167,7 @@ __all__ = [
     "CaseSpec",
     "ToolCall",
     "VerificationResult",
-    "repeated_tool_pattern",
-    "should_propose",
+    "repeated_operation_pattern",
     "verify",
     # Part B — closed loop
     "LoopResult",
@@ -261,6 +261,10 @@ __all__ = [
     "CompactionRecord",
     "SessionManager",
     "SessionStore",
+    "LoadReport",
+    "fork_session",
+    "collect_garbage",
+    "referenced_hashes",
     "ProjectedEntry",
     "SessionError",
     "default_session_path",
@@ -269,8 +273,6 @@ __all__ = [
     "CheckpointStore",
     "SkillUsageHook",
     "SelfGenerationHook",
-    "RustExecutor",
-    "executor_from_env",
 ]
 
 __version__ = "0.2.0"

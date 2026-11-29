@@ -122,6 +122,20 @@ def test_bank_shared_with_generated_examples_blocks_promotion(store, tmp_path):
     assert "shares 1 input" in report.reason
 
 
+def test_one_shared_input_is_excluded_but_a_large_bank_still_passes(store, tmp_path):
+    # 6 cases, one collides with a proposal example: 5 independent remain.
+    pairs = [("hello\n", "HELLO\n")] + [(f"w{i}\n", f"W{i}\n") for i in range(5)]
+    seed_bank(store, "upper", pairs)
+    proposal = make_proposal(tests=[CaseSpec("hello\n", "HELLO\n")])
+    target = materialize(tmp_path, proposal)
+
+    report = SkillEvaluator(store).evaluate(proposal, target)
+
+    assert report.passed is True
+    assert report.shared_inputs == 1
+    assert report.independent_cases == 5
+
+
 def test_bank_of_five_passes_and_reports_digest(store, tmp_path):
     pairs = [("a\n", "A\n"), ("b\n", "B\n"), ("c\n", "C\n"), ("d\n", "D\n"), ("e\n", "E\n")]
     seed_bank(store, "upper", pairs)

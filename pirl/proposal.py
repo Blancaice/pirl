@@ -1,10 +1,8 @@
 """Trigger sources, proposal structure, and the verification gate (B3/B4/B5).
 
-B3 — when to propose a skill:
-
-    * the run ended in failure (post-mortem)
-    * the same tool sequence repeated ``>= n`` times
-    * the user explicitly asked (``/skill-extract``)
+B3 — trigger selection is owned by ``SkillLearningPlugin``. This module only
+defines the operation signature used by that trigger and the proposal/gate
+data model.
 
 B4 — a proposal is a skill *directory* that must carry tests:
 
@@ -61,47 +59,52 @@ _SENSITIVE_ENV_MARKERS = (
 
 @dataclass(frozen=True)
 class ToolCall:
-    """A single tool invocation in a run trace."""
+    """A single tool invocation in a run trace.
+
+    ``result`` is a truncated, redacted preview of what the tool answered. Names
+    and arguments alone only show what the agent tried; the answer is where the
+    repository's conventions and the failing assertion actually live, so the
+    generator cannot distil a usable skill without it.
+    """
 
     name: str
     args: str = ""
+    result: str = ""
 
 
 def _tool_name(tool) -> str:
     return tool.name if isinstance(tool, ToolCall) else str(tool)
 
 
-def repeated_tool_pattern(trace: Sequence, n: int = 3) -> bool:
-    """True when the same contiguous tool sequence repeats ``n`` times in a row.
+def repeated_operation_pattern(trace: Sequence, n: int = 3) -> bool:
+    """True when one non-read operation repeats with identical arguments.
 
-    Examples (n=3)::
-
-        ["bash", "bash", "bash"]                     -> True  (block of length 1)
-        ["bash", "read", "bash", "read", "bash", "read"] -> True  (block of length 2)
-        ["bash", "read"]                             -> False
+    Tool names alone are too broad: three ``read_file`` calls are normal, but
+    three identical writes or test commands with no progress are useful stuck
+    signals. Arguments are normalized as JSON when possible so key ordering
+    and whitespace do not hide an identical operation.
     """
-    names = [_tool_name(t) for t in trace]
-    max_block = len(names) // n
-    for length in range(1, max_block + 1):
-        for start in range(0, len(names) - length * n + 1):
-            block = names[start : start + length]
-            if names[start : start + length * n] == block * n:
-                return True
+    import json
+
+    ignored = {"read_file", "list_files", "search"}
+    signatures = []
+    for item in trace:
+        name = _tool_name(item)
+        if name in ignored:
+            signatures.append(None)
+            continue
+        args = getattr(item, "args", "") if hasattr(item, "args") else ""
+        try:
+            normalized = json.dumps(json.loads(str(args)), sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            normalized = " ".join(str(args).split())
+        signatures.append((name, normalized))
+
+    for index in range(len(signatures) - n + 1):
+        block = signatures[index : index + n]
+        if block[0] is not None and len(set(block)) == 1:
+            return True
     return False
-
-
-def should_propose(
-    trace: Sequence,
-    outcome: str,
-    *,
-    user_requested: bool = False,
-    n: int = 3,
-) -> bool:
-    """B3: decide whether to propose a new skill for this run."""
-    # Failure learning is owned by SkillLearningPlugin, which requires a
-    # persistent repeated failure signature. This helper only handles explicit
-    # extraction and repeated tool patterns.
-    return repeated_tool_pattern(trace, n) or user_requested
 
 
 # --------------------------------------------------------------------------- #

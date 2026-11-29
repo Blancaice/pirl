@@ -1,0 +1,8 @@
+{"input": "Hello World", "expected": "hello-world"}
+{"input": " a  b ", "expected": "a-b"}
+{"input": "--X--", "expected": "x"}
+{"input": "Caf\u00e9!", "expected": "caf"}
+{"input": "", "expected": ""}
+{"input": "ONE", "expected": "one"}
+{"input": "a b", "expected": "a-b"}
+{"input": "x_y", "expected": "x-y"}

@@ -11,7 +11,6 @@ retirement actually work.
 from __future__ import annotations
 
 import hashlib
-import os
 import shlex
 import threading
 import time
@@ -29,7 +28,7 @@ from .plugins.compaction import (
 from .context import ContextManager, ContextView
 from .session import SessionManager, stable_hash, strip_runtime_keys
 from .lifecycle import SkillStore
-from .llm import ChatClient, ToolSpec, Usage
+from .llm import ToolSpec, Usage
 from .plugins.self_generation import LoopResult, SelfGenLoop
 from .prompt import PromptSection, format_skills_for_prompt, render_sections
 from .protocols import CheckpointWriter, EventSink, ModelProvider, PromptBuilder, ToolProvider, Verifier
@@ -37,17 +36,18 @@ from .proposal import ToolCall
 from .plugins.skills import Skill
 from .agent_policy import (
     budget_failure,
+    evidence_preview,
     may_mutate,
     parse_tool_args,
     result_preview,
     steering_message,
 )
 from .tools import (
-    ToolRegistry,
     ToolResult,
     _command_paths,
 )
 from .plugins.hooks import SelfGenerationHook, SkillUsageHook
+from .redaction import redact_text
 from .verification import run_verification
 
 BASE_SYSTEM = (
@@ -282,6 +282,23 @@ class Agent:
         if self.on_step is not None:
             self.on_step(event)
 
+    def _close_stuck(self, trace: List[ToolCall], message: str) -> RunResult:
+        """Close a guard-terminated run, consulting the verifier first.
+
+        The loop guards end a run deterministically, but until now they closed
+        with ``verification_failed=False``: the run record then claimed
+        ``verified: true`` for a run where nothing was verified, and
+        verifier-backed learning (``SkillLearningPlugin``) silently skipped the
+        failure. A guard is a real task failure, so it earns one final
+        verification call, exactly like a rejected ``finish`` does.
+        """
+        verification_failed = False
+        if self.verify_command:
+            self._emit(ToolCalled("verify", self.verify_command))
+            passed, _output = self._verify(self.verify_command)
+            verification_failed = not passed
+        return self._close(trace, "failure", "", message, verification_failed)
+
     def _verify(self, command: str) -> tuple[bool, str]:
         workspace = self.tools.workspace if self.tools is not None else "."
         executor = self.tools.executor if self.tools is not None else None
@@ -380,18 +397,149 @@ class Agent:
         except TypeError:
             return self.client.stream(messages, tools=tool_specs, on_delta=self.on_text)
 
-    def _prepare_view(self, journal: List[Dict[str, Any]], task: str) -> ContextView:
-        """Derive this request's bounded view from the journal."""
+    def _request_params(self) -> Dict[str, Any]:
+        """Sampling parameters actually sent by this provider, if exposed."""
+        getter = getattr(self.client, "request_params", None)
+        if callable(getter):
+            try:
+                return dict(getter())
+            except Exception:
+                return {}
+        return {}
+
+    def _record_request(
+        self,
+        session: Any,
+        step: int,
+        wire_messages: List[Dict[str, Any]],
+        runtime_identity: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Log this request, as a delta when it extends the previous one."""
+        request_hash = stable_hash(wire_messages)
+        if getattr(self, "_request_session_id", "") != str(getattr(session, "session_id", "")):
+            self._last_request_id = ""
+            self._last_request_wire = None
+            self._request_session_id = str(getattr(session, "session_id", ""))
+
+        base_id = self._last_request_id
+        base_wire = self._last_request_wire
+        if base_wire is None:
+            latest = getattr(session, "latest_model_request", None)
+            if latest is not None:
+                previous = latest()
+                if previous is not None:
+                    base_id = str(previous.get("id", ""))
+                    base_wire = session.request_messages(previous)
+
+        appended = None
+        if (
+            base_id
+            and base_wire is not None
+            and len(base_wire) <= len(wire_messages)
+            and wire_messages[: len(base_wire)] == base_wire
+        ):
+            appended = wire_messages[len(base_wire):]
+
+        kwargs: Dict[str, Any] = {"params": self._request_params()}
+        if appended is not None:
+            kwargs["base_request_id"] = base_id
+            kwargs["appended"] = appended
+        entry = session.append_model_request(
+            step,
+            request_hash,
+            str(runtime_identity["toolSchemaHash"]),
+            wire_messages,
+            **kwargs,
+        )
+        self._last_request_id = str(entry.get("id", ""))
+        self._last_request_wire = list(wire_messages)
+        return entry
+
+    def _prepare_view(
+        self,
+        journal: List[Dict[str, Any]],
+        task: str,
+        *,
+        session: Any | None = None,
+    ) -> ContextView:
+        """Derive this request's bounded view from the journal and its settings."""
+        settings = None
+        previous = ""
+        if session is not None:
+            getter = getattr(session, "projection_settings", None)
+            if getter is not None:
+                settings = getter()
+            latest = getattr(session, "latest_compaction", None)
+            if latest is not None:
+                compaction = latest()
+                if compaction and str(compaction.get("kind", "summary")) == "summary":
+                    previous = str(compaction.get("summary", ""))
         if self.context_manager is not None:
             prepare_view = getattr(self.context_manager, "prepare_view", None)
             if prepare_view is not None:
-                return prepare_view(journal, task)
+                try:
+                    return prepare_view(
+                        journal, task, settings=settings, previous_summary=previous
+                    )
+                except TypeError:
+                    try:
+                        return prepare_view(journal, task, settings=settings)
+                    except TypeError:
+                        return prepare_view(journal, task)
             return ContextView(self.context_manager.prepare(journal, task))
         if self.context_budget and estimate_context_tokens(journal) > self.context_budget:
             return ContextView(
                 compact(self.summarize, journal, task, keep_recent=self.keep_recent)
             )
         return ContextView(journal)
+
+    def _bind_offload_sink(self, session: Any) -> None:
+        """Turn object externalisation into a journal event."""
+        setter = getattr(self.context_manager, "set_offload_sink", None)
+        append = getattr(session, "append_offload", None)
+        if setter is None or append is None:
+            return
+
+        def sink(object_hash: str, source: str, chars: int) -> None:
+            append(object_hash, chars, source)
+
+        setter(sink)
+
+    def _freeze_projection(self, session: Any) -> None:
+        """Record the view settings once, before the first request of a session."""
+        if self.context_manager is None:
+            return
+        read = getattr(session, "projection_settings", None)
+        append = getattr(session, "append_projection", None)
+        settings = getattr(self.context_manager, "projection_settings", None)
+        if read is None or append is None or settings is None:
+            return
+        if read() is None:
+            append(settings())
+
+    @staticmethod
+    def _record_tool_call(
+        session: Any,
+        call_id: str,
+        name: str,
+        ok: bool,
+        duration_ms: float,
+        message_entry: Any,
+    ) -> None:
+        append = getattr(session, "append_tool_call", None)
+        if append is None:
+            return
+        message_id = str((message_entry or {}).get("id", ""))
+        append(
+            call_id, name, ok=ok, duration_ms=duration_ms, message_id=message_id
+        )
+
+    @staticmethod
+    def _sync_session(session: Any) -> None:
+        """Durability barrier at a step boundary (never per entry)."""
+        sync = getattr(session, "sync", None)
+        if sync is not None:
+            sync()
 
     def _persist_compaction(self, session: Any, record: Any) -> None:
         """Append the view decision as a ``compaction`` entry (never rewrite)."""
@@ -407,7 +555,11 @@ class Agent:
             details=getattr(record, "details", None),
             previous_summary_used=bool(getattr(record, "previous_summary_used", False)),
             kind=str(getattr(record, "kind", "summary")),
+            summarized_entry_ids=owners[:index],
         )
+        # The compaction changes how the next request is assembled; make it
+        # durable before that request is acknowledged as sent.
+        self._sync_session(session)
 
     def _record_model_identity(self, session: Any) -> None:
         model = str(getattr(self.client, "model", "") or "")
@@ -428,11 +580,16 @@ class Agent:
             except OSError:
                 payload = b""
             skill_hashes[skill.name] = hashlib.sha256(payload).hexdigest()
+        redacted_prompt = redact_text(system_message)
         return {
             "cwd": str(getattr(self.tools, "workspace", "")),
             "provider": str(getattr(self.client, "base_url", "") or ""),
             "model": str(getattr(self.client, "model", "") or ""),
             "systemPromptHash": hashlib.sha256(system_message.encode("utf-8")).hexdigest(),
+            # Keep the bytes, not just the hash, so a request is reconstructable.
+            "systemPrompt": redacted_prompt,
+            "systemPromptRedacted": redacted_prompt != system_message,
+            "requestParams": self._request_params(),
             "toolSchemaHash": stable_hash(tools),
             "toolSchema": tools,
             "skillHashes": skill_hashes,
@@ -472,7 +629,26 @@ class Agent:
         compact_now = getattr(self.context_manager, "compact_now", None)
         if compact_now is None:
             return "failed"
-        view = compact_now(session.build_context(), task)
+        settings = None
+        previous = ""
+        reader = getattr(session, "projection_settings", None)
+        if reader is not None:
+            settings = reader()
+        latest = getattr(session, "latest_compaction", None)
+        if latest is not None:
+            compaction = latest()
+            if compaction and str(compaction.get("kind", "summary")) == "summary":
+                previous = str(compaction.get("summary", ""))
+        try:
+            view = compact_now(
+                session.build_context(), task,
+                settings=settings, previous_summary=previous,
+            )
+        except TypeError:
+            try:
+                view = compact_now(session.build_context(), task, settings=settings)
+            except TypeError:
+                view = compact_now(session.build_context(), task)
         if view.compaction is None:
             return "failed"
         self._persist_compaction(session, view.compaction)
@@ -603,6 +779,11 @@ class Agent:
         self._steered = False
         self._fingerprint_cache = None
         self._current_step = 0
+        # Last logged request, used to write a delta snapshot instead of
+        # re-storing the whole history every step.
+        self._last_request_id = ""
+        self._last_request_wire: List[Dict[str, Any]] | None = None
+        self._request_session_id = ""
         # Agent instances are reusable; accounting belongs to one run, not to
         # the lifetime of the instance.
         self._usage = Usage()
@@ -622,7 +803,14 @@ class Agent:
                 raise ValueError("invalid checkpoint: missing system message")
             if not any(entry.get("type") == "message" for entry in session.entries):
                 session.import_messages(restored)
-            trace = [ToolCall(str(item["name"]), str(item["args"])) for item in resume_state.get("trace", [])]
+            trace = [
+                ToolCall(
+                    str(item["name"]),
+                    str(item["args"]),
+                    str(item.get("result", "") or ""),
+                )
+                for item in resume_state.get("trace", [])
+            ]
         else:
             if not any(entry.get("type") == "message" for entry in session.entries):
                 session.append_message({"role": "system", "content": self._system_message()})
@@ -637,6 +825,10 @@ class Agent:
             **runtime_identity,
             "workspaceHash": self._workspace_identity_hash(),
         })
+        # Freeze how messages are rendered (thresholds, dedupe) before the first
+        # request, so a later run with different flags cannot rewrite old bytes.
+        self._freeze_projection(session)
+        self._bind_offload_sink(session)
         started = time.monotonic()
         tool_calls = 0
         repeat_count = 0
@@ -655,16 +847,13 @@ class Agent:
                 return self._close(trace, "failure", "", "cancelled")
             progress_before = ""
             # The journal is append-only; every request rebuilds its view from it.
-            view = self._prepare_view(session.build_context(), user_message)
+            view = self._prepare_view(
+                session.build_context(), user_message, session=session
+            )
             if view.compaction is not None:
                 self._persist_compaction(session, view.compaction)
             wire_messages = strip_runtime_keys(view.messages)
-            session.append_model_request(
-                step,
-                stable_hash(wire_messages),
-                str(runtime_identity["toolSchemaHash"]),
-                wire_messages,
-            )
+            self._record_request(session, step, wire_messages, runtime_identity)
             self._emit(StepStart(step, self.max_steps))
             try:
                 if self.stream and hasattr(self.client, "stream"):
@@ -757,10 +946,12 @@ class Agent:
                 tc, call_id = item
                 args = _parse_args(tc.arguments)
                 if isinstance(args, str):
-                    return item, args, ToolResult("", args)
+                    return item, args, ToolResult("", args), 0.0
                 if self.tools is None:
-                    return item, args, ToolResult("", "no tools registered")
-                return item, args, self.tools.execute(tc.name, args)
+                    return item, args, ToolResult("", "no tools registered"), 0.0
+                started_tool = time.monotonic()
+                result = self.tools.execute(tc.name, args)
+                return item, args, result, (time.monotonic() - started_tool) * 1000.0
 
             executed = []
             new_evidence = False
@@ -833,18 +1024,30 @@ class Agent:
                         result = ToolResult(f"skill {name} application recorded")
                     else:
                         result = ToolResult("", "skill must be retrieved first and reason is required")
-                    trace.append(ToolCall(tc.name, tc.arguments))
+                    trace.append(
+                        ToolCall(
+                            tc.name,
+                            tc.arguments,
+                            "application recorded" if result.ok else "",
+                        )
+                    )
                     session.append_message({"role": "tool", "tool_call_id": call_id, "content": result.to_message(source="tool:adopt_skill")})
                     continue
 
                 found = next(x for x in executed if x[0] == (tc, call_id))
-                _, args, result = found
+                _, args, result, duration_ms = found
                 if result.ok:
                     key = self._evidence_key(tc.name, args if isinstance(args, dict) else {})
                     if key and key not in self._evidence:
                         self._evidence.add(key)
                         new_evidence = True
-                trace.append(ToolCall(tc.name, tc.arguments))
+                trace.append(
+                    ToolCall(
+                        tc.name,
+                        tc.arguments,
+                        redact_text(evidence_preview(result)),
+                    )
+                )
                 self._emit(ToolCalled(tc.name, tc.arguments))
                 self._emit(ToolFinished(tc.name, result.ok, _result_preview(result)))
 
@@ -860,14 +1063,20 @@ class Agent:
                         if callback is not None:
                             callback(skill_name)
 
-                session.append_message(
+                tool_message = session.append_message(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": result.to_message(source=f"tool:{tc.name}"),
                     }
                 )
+                self._record_tool_call(
+                    session, call_id, tc.name, result.ok, duration_ms, tool_message
+                )
 
+            # Step boundary: everything this request/response pair produced is
+            # durable before the loop depends on it.
+            self._sync_session(session)
             if self.checkpoint is not None:
                 self.checkpoint(
                     {
@@ -897,7 +1106,7 @@ class Agent:
                     steer = steer or "no new evidence"
             if steer:
                 if self.max_steps is None or self._steered:
-                    return self._close(trace, "failure", "", steer)
+                    return self._close_stuck(trace, steer)
                 self._steered = True
                 # One nudge, one strike: after the steering message a single
                 # repeat ends the run instead of another full guard period.
@@ -908,7 +1117,7 @@ class Agent:
                 )
                 steer = ""
 
-        return self._close(trace, "failure", "", "max steps exceeded")
+        return self._close_stuck(trace, "max steps exceeded")
 
     def _close(
         self, trace: List[ToolCall], outcome: str, answer: str, message: str = "",
@@ -925,6 +1134,7 @@ class Agent:
         if session is not None and str(answer).strip():
             # The final answer is part of the journal, so a resumed run replays it.
             session.append_message({"role": "assistant", "content": answer})
+        self._sync_session(session)
         verified = None if not self.verify_command else not verification_failed
         return RunResult(
             answer, outcome, trace, list(self._reasoning_log), self._usage, loop_result,

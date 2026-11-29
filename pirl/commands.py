@@ -10,17 +10,10 @@ returned unchanged (the caller is responsible for surfacing any read error).
 
 from __future__ import annotations
 
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Sequence
 
 from .frontmatter import strip_frontmatter
 from .plugins.skills import Skill
-
-
-def _lookup_skill(skills: Sequence[Skill], name: str) -> Optional[Skill]:
-    for skill in skills:
-        if skill.name == name:
-            return skill
-    return None
 
 
 def expand_skill_command(text: str, skills: Sequence[Skill] | Mapping[str, Skill]) -> str:
